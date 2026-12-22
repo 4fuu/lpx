@@ -5,25 +5,31 @@
   </picture>
 </p>
 
-lpx is a local browser CLI for agents. It uses [Lightpanda](https://github.com/lightpanda-io/browser) to render and interact with web pages. Each named session keeps one page live across commands.
+lpx lets coding agents browse the web from the terminal. An agent can open a JavaScript page, click a button, wait for the content to change, and read the result without reloading the page or writing a browser script.
 
-`lpx read` uses [webxtract](https://github.com/taehnkim/webxtract) to extract the title, authors, publication date, and article text from the rendered HTML. Its bundled machine learning model runs locally on your CPU. Extraction requires no separate model download, LLM, or external API.
+Start with `lpx --help`. The offline guide includes commands, examples, output formats, and how to recover from errors. An agent can use it without a separate skill or this README.
 
-lpx is local-only: there is no remote sync or network fallback, and failed operations are not retried or replayed automatically. The package is version 0.1.0 and is not published to npm.
+## Features
 
-Run `lpx --help` for the complete, offline, self-contained reference to every command, option, limit, error, and workflow.
+- Run fully headless on servers, in containers, or in CI. [Lightpanda](https://github.com/lightpanda-io/browser) executes JavaScript without a display server, GPU, or Chromium installation.
+- Inspect a page with `lpx snapshot`, then click or fill fields using the numbered elements in the output. Each command works on the same live page. lpx never automatically repeats a failed action.
+- Keep accounts separate with `--session NAME`. Each session has its own page and cookies. Only cookies survive a graceful restart, and they stay on the local machine.
+- Get article text with `lpx read`, or add `--json` for the title, authors, and publication date. The [webxtract](https://github.com/taehnkim/webxtract) model runs on your CPU using the rendered HTML. It ships with the package and needs no LLM or external extraction API.
 
 ## Requirements
 
-- Node.js 22.23.4 or newer on macOS or Linux.
-- A Lightpanda binary. The `@lightpanda/browser` dependency provides one on supported platforms; if lookup fails, run `npx @lightpanda/browser install` or set `LIGHTPANDA_EXECUTABLE_PATH`.
+- Node.js 22.23.4 or newer on macOS or Linux (glibc), x64 or arm64.
+- npm installs the matching Lightpanda binary automatically through `@lightpanda/browser`. To use an existing binary, set `LIGHTPANDA_EXECUTABLE_PATH`.
 
 ## Install from a checkout
+
+lpx is not yet published to npm. From the repository root, run:
 
 ```sh
 npm ci
 npm pack
 npm install -g ./4fuu-lpx-0.1.0.tgz
+lpx --help
 ```
 
 ## Quick start
