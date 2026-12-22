@@ -1,6 +1,6 @@
-# Releasing lpx to npm
+# Releasing lpx on npm and GitHub
 
-Publish **`@4fu/lpx`** to `https://registry.npmjs.org/` with public access and the `latest` tag. The executable is `lpx`. The GitHub owner is `4fuu`, but the npm scope is `@4fu`. Only publish with explicit approval. A release does not authorize changing repository visibility, pushing to `main`, or creating a GitHub release.
+A complete release includes **`@4fu/lpx`** on the public npm registry under `latest` and a matching GitHub Release in `4fuu/lpx`. The executable is `lpx`. Confirm approval for both destinations before publishing. Get separate approval for a push to `main` or a repository visibility change.
 
 ## Choose the calendar version
 
@@ -82,4 +82,23 @@ An HTTP 202, a temporary `0.0.0-stage` version, or a 404 immediately after submi
 )
 ```
 
-Report the [npm package](https://www.npmjs.com/package/@4fu/lpx), version, tested commit, and public install result. Keep the archive until verification succeeds. If a published version needs a fix, prepare a new revision and obtain release approval.
+## Create the matching GitHub Release
+
+Use the exact commit that produced the npm package, even if `main` has advanced. Set `commit` to its full SHA and confirm it is on the remote. Check for an existing tag and release first. Never move a published tag. If GitHub is missing a release for an existing npm version, verify the original tarball against npm and complete only the GitHub step.
+
+```bash
+tag="v$version"
+git ls-remote origin "refs/tags/$tag"
+gh release list --repo 4fuu/lpx
+```
+
+Write English release notes in `$work/notes.md` with user-visible changes, installation instructions, and a link to the exact npm version. For a new stable version, attach the verified npm archive without rebuilding it:
+
+```bash
+gh release create "$tag" "$archive" --repo 4fuu/lpx --target "${commit:?Set the tested commit SHA}" \
+  --title "LPX $version" --notes-file "$work/notes.md" --latest
+gh release view "$tag" --repo 4fuu/lpx --json url,tagName,isDraft,isPrerelease
+gh release download "$tag" --repo 4fuu/lpx -p '*.tgz' -O - | cmp - "$archive"
+```
+
+Verify the tag points to the tested commit and the release is neither a draft nor a prerelease. Report both release links, the commit, and the public install result. Keep the archive until verification succeeds. If a published version needs a fix, prepare a new revision and obtain release approval.
