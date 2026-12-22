@@ -73,13 +73,13 @@ DEFAULTS, LIMITS, AND STORAGE
   cap: 1 MiB. Cookies flush on close/idle/stop; crash/SIGKILL may lose changes.
 
 WORKFLOWS
-  Read an article:        lpx read https://example.com/article --json
+  Read an article:        lpx read https://go.dev/blog/maps --json
   Dynamic page:           lpx open URL --wait-selector '#ready'
                           lpx snapshot; lpx click @12; lpx wait '#result'
                           lpx read --json; lpx scroll down; lpx back
   Named session:          lpx --session work open URL; lpx --session work read
                           lpx session list; lpx session close work
-  Secret fill (stdin):    read -r -s LPX_SECRET
+  Secret fill (Bash):     IFS= read -r -s LPX_SECRET
                           printf '%s' "$LPX_SECRET" | lpx fill '#password' --stdin
                           lpx press Enter
   Cookie state:           lpx --session work state export "$HOME/.lpx/work-cookies.json"
@@ -97,21 +97,21 @@ NATIVE PASSTHROUGH
   Discover native options with lpx help <native-command> or
   lpx native help <command>. Missing binary exits 1; install with
   npx @lightpanda/browser install or set an env override. Native agent may
-  contact an external LLM provider unless --no-llm; LPX workflows make no calls.
+  contact an external LLM provider unless --no-llm; read extracts locally.
 
 ERROR RECOVERY AND SAFETY
   Usage errors (exit 2): unknown command/option, missing/extra args, bad URL,
   session name, @ID, scroll direction, or fill --stdin/TEXT conflict.
   NO_PAGE: run open URL or read URL first.
-  NavigationTimeout/TIMEOUT: slow navigation; retry with --wait-selector or
-  wait CSS after inspecting. HTTP_ERROR: 4xx/5xx; fix URL/server and run open
+  NavigationTimeout/TIMEOUT: inspect html; wait CSS if the page loaded, or
+  reopen if empty. HTTP_ERROR: 4xx/5xx; fix URL/server and run open
   or read URL for a new navigation; wait/current read does not clear it.
   Inspect with snapshot/html/read before repeating any click, fill, or submit;
   lpx never retries or replays actions.
   NO_HISTORY: back only traverses same-document pushState entries.
-  NodeNotFound: missing CSS selector (wait/open --wait-selector) or stale @ID; verify selector, refresh snapshot, or use CSS.
-  isArticle:false or empty read is success; inspect with read --json/markdown/
-  html. Extraction over 10 MiB fails with "html exceeds the 10 MB limit".
+  NodeNotFound: check the CSS selector or refresh stale @IDs with snapshot.
+  isArticle:false or empty read is success; inspect with read --json, markdown
+  or html. Extraction over 10 MiB fails with "html exceeds the 10 MB limit".
   request too large: serialized request exceeds 64 KiB.
   Missing/failed native binary/command: fix lookup env or install; native status
   is returned unchanged and there is no daemon fallback.
