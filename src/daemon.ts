@@ -61,6 +61,15 @@ function resolveIdleTimeoutMs(env: NodeJS.ProcessEnv): number {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 15 * 60 * 1000;
 }
 
+function sessionDirectoryName(name: string): string {
+  let encoded = '';
+  for (const character of name) {
+    const code = character.charCodeAt(0);
+    encoded += code >= 65 && code <= 90 ? `~${character.toLowerCase()}` : character;
+  }
+  return encoded;
+}
+
 function parseRequest(payload: string): ParsedRequest {
   let value: unknown;
   try {
@@ -338,7 +347,7 @@ class Daemon {
   private createSession(name: string): SessionState {
     return {
       name,
-      dir: path.join(this.home, 'sessions', name),
+      dir: path.join(this.home, 'sessions', sessionDirectoryName(name)),
       runtime: undefined,
       active: false,
       tail: Promise.resolve(),
