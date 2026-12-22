@@ -3,6 +3,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, statSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { findBinary } from '@lightpanda/browser';
@@ -51,6 +52,13 @@ type ChildState = {
   exitPromise: Promise<ExitResult>;
   closing: boolean;
   aborted: boolean;
+};
+
+type AtomicReservation = {
+  file: string;
+  dir: string;
+  temp: string;
+  handle: FileHandle | null;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -169,22 +177,41 @@ async function syncDirectory(dir: string): Promise<void> {
   }
 }
 
-async function atomicWriteFile(file: string, data: string, mode = 0o600): Promise<void> {
+async function reserveAtomicFile(file: string, mode = 0o600): Promise<AtomicReservation> {
   const dir = path.dirname(file);
   const temp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
-  let handle;
+  const handle = await fsp.open(temp, 'wx', mode);
+  return { file, dir, temp, handle };
+}
+
+async function cleanupAtomicFile(reservation: AtomicReservation): Promise<void> {
+  const handle = reservation.handle;
+  reservation.handle = null;
+  await handle?.close().catch(() => undefined);
+  await removeFile(reservation.temp);
+}
+
+async function commitAtomicFile(reservation: AtomicReservation, data: string, mode = 0o600): Promise<void> {
+  const handle = reservation.handle;
+  if (handle === null) throw new Error('Atomic output reservation is already closed');
+  reservation.handle = null;
   try {
-    handle = await fsp.open(temp, 'wx', mode);
     await handle.writeFile(data, 'utf8');
     await handle.chmod(mode);
     await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await fsp.rename(temp, file);
-    await syncDirectory(dir);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  await fsp.rename(reservation.temp, reservation.file);
+  await syncDirectory(reservation.dir);
+}
+
+async function atomicWriteFile(file: string, data: string, mode = 0o600): Promise<void> {
+  const reservation = await reserveAtomicFile(file, mode);
+  try {
+    await commitAtomicFile(reservation, data, mode);
   } catch (error) {
-    await handle?.close().catch(() => undefined);
-    await fsp.unlink(temp).catch(() => undefined);
+    await cleanupAtomicFile(reservation).catch(() => undefined);
     throw error;
   }
 }
@@ -289,7 +316,9 @@ export class Runtime {
   /**
    * Close any live browser process, ending its current page, then export the
    * flushed cookie state to `file`. A missing destination or regular file is
-   * accepted; symlinks and special files are refused before closing.
+   * accepted; symlinks and special files are refused before closing. A private
+   * temporary output is reserved before closing, so missing or unwritable
+   * parents leave the live page running.
    */
   exportState(file: string): Promise<void> {
     if (typeof file !== 'string' || file.length === 0) {
@@ -297,9 +326,16 @@ export class Runtime {
     }
     return this.runExclusive(async () => {
       await assertRegularExportDestination(file);
-      await this.closeLocked();
-      const cookies = (await this.readInternalCookies()) ?? [];
-      await atomicWriteFile(file, JSON.stringify(cookies), 0o600);
+      const reservation = await reserveAtomicFile(file, 0o600);
+      try {
+        await this.closeLocked();
+        const cookies = (await this.readInternalCookies()) ?? [];
+        await assertRegularExportDestination(file);
+        await commitAtomicFile(reservation, JSON.stringify(cookies), 0o600);
+      } catch (error) {
+        await cleanupAtomicFile(reservation).catch(() => undefined);
+        throw error;
+      }
     });
   }
 

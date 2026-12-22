@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { chmod, lstat, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -271,6 +271,54 @@ test('refuses non-regular export destinations without closing the live page', as
   }
 });
 
+test('preserves the live page when an export parent is missing or unusable', async () => {
+  const fixture = await startFixture();
+  try {
+    await withTempRoot(async (root) => {
+      const runtime = new Runtime(path.join(root, 'session'));
+      const missingParent = path.join(root, 'missing-parent', 'out.json');
+      const notDirectory = path.join(root, 'not-a-directory');
+      const lockedDirectory = path.join(root, 'locked');
+      await writeFile(notDirectory, 'file', { mode: 0o600 });
+      await mkdir(lockedDirectory, { mode: 0o700 });
+      const testReadOnly = typeof process.getuid === 'function' && process.getuid() !== 0;
+      if (testReadOnly) await chmod(lockedDirectory, 0o500);
+      try {
+        await runtime.call('goto', { url: `${fixture.base}/state` });
+        await runtime.call('evaluate', { script: `window.__exportLive = 11; 'ok'` });
+        assert.equal(runtime.active, true);
+
+        await assert.rejects(() => runtime.exportState(missingParent), /ENOENT|no such file/i);
+        assert.equal(runtime.active, true);
+        await assert.rejects(
+          () => runtime.exportState(path.join(notDirectory, 'out.json')),
+          /ENOTDIR|not a directory/i,
+        );
+        assert.equal(runtime.active, true);
+        if (testReadOnly) {
+          await assert.rejects(
+            () => runtime.exportState(path.join(lockedDirectory, 'out.json')),
+            /EACCES|permission denied/i,
+          );
+          assert.equal(runtime.active, true);
+        }
+
+        const state = JSON.parse(await runtime.call('evaluate', {
+          script: `({ live: window.__exportLive })`,
+        }));
+        assert.deepEqual(state, { live: 11 });
+        const leftovers = (await readdir(root)).filter((name) => name.endsWith('.tmp'));
+        assert.deepEqual(leftovers, []);
+      } finally {
+        if (testReadOnly) await chmod(lockedDirectory, 0o700);
+        await runtime.close().catch(() => undefined);
+      }
+    });
+  } finally {
+    await fixture.close();
+  }
+});
+
 test('restores HttpOnly cookies after restart and leaves no stale state after logout', async () => {
   const fixture = await startFixture();
   try {
@@ -449,13 +497,47 @@ process.stdin.on('data', (chunk) => {
   }
 });
 process.stdin.on('end', () => {
-  if (jar) fs.writeFileSync(jar, '[]\\n', { mode: 0o600 });
+  if (jar) fs.writeFileSync(jar, mode === 'bad-jar' ? 'not-json\\n' : '[]\\n', { mode: 0o600 });
   process.exit(0);
 });
 `, { mode: 0o755 });
   await chmod(script, 0o755);
   return script;
 }
+
+test('cleans a reserved export output when close fails', async () => {
+  await withTempRoot(async (root) => {
+    const fake = await writeFakeBrowser(root);
+    const counter = path.join(root, 'counter');
+    await writeFile(counter, '1');
+    const oldBinary = process.env.LIGHTPANDA_EXECUTABLE_PATH;
+    const oldCounter = process.env.FAKE_LPX_COUNTER;
+    const oldMode = process.env.FAKE_LPX_MODE;
+    process.env.LIGHTPANDA_EXECUTABLE_PATH = fake;
+    process.env.FAKE_LPX_COUNTER = counter;
+    process.env.FAKE_LPX_MODE = 'bad-jar';
+    const runtime = new Runtime(path.join(root, 'session'));
+    const output = path.join(root, 'out.json');
+    try {
+      assert.equal(await runtime.call('goto', { url: 'http://127.0.0.1/' }), 'ok');
+      await assert.rejects(() => runtime.exportState(output), /Temporary cookie jar is not valid JSON/);
+      assert.equal(runtime.active, false);
+      const leftovers = (await readdir(root)).filter(
+        (name) => name.startsWith('.out.json.') && name.endsWith('.tmp'),
+      );
+      assert.deepEqual(leftovers, []);
+      await assert.rejects(() => lstat(output), /ENOENT/);
+    } finally {
+      await runtime.close().catch(() => undefined);
+      if (oldBinary === undefined) delete process.env.LIGHTPANDA_EXECUTABLE_PATH;
+      else process.env.LIGHTPANDA_EXECUTABLE_PATH = oldBinary;
+      if (oldCounter === undefined) delete process.env.FAKE_LPX_COUNTER;
+      else process.env.FAKE_LPX_COUNTER = oldCounter;
+      if (oldMode === undefined) delete process.env.FAKE_LPX_MODE;
+      else process.env.FAKE_LPX_MODE = oldMode;
+    }
+  });
+});
 
 test('does not replay a call after process death', async () => {
   await withTempRoot(async (root) => {
