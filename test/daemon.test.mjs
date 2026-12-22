@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { request } from '../dist/client.js';
+
+const testDirectory = path.dirname(fileURLToPath(import.meta.url));
+const daemonSource = path.resolve(testDirectory, '../dist/daemon.js');
+
+const STUB_RUNTIME = `
+import { appendFileSync } from 'node:fs';
+import path from 'node:path';
+
+export class Runtime {
+  constructor(dir) {
+    this.dir = dir;
+  }
+  async call(tool, args) {
+    return 'called:' + tool;
+  }
+  async close() {
+    appendFileSync(process.env.STUB_LOG, 'close:' + path.basename(this.dir) + '\\n');
+  }
+  async importState(filePath) {
+    appendFileSync(process.env.STUB_LOG, 'import:' + path.basename(this.dir) + ':' + filePath + '\\n');
+  }
+  async exportState(filePath) {
+    appendFileSync(process.env.STUB_LOG, 'export:' + path.basename(this.dir) + ':' + filePath + '\\n');
+  }
+  async clear() {
+    appendFileSync(process.env.STUB_LOG, 'clear:' + path.basename(this.dir) + '\\n');
+  }
+}
+`;
+
+const STUB_PAGE = `
+import { appendFileSync } from 'node:fs';
+
+export async function runPage(runtime, op, args) {
+  if (op === 'echo') {
+    return args[0] ?? '';
+  }
+  if (op === 'large') {
+    return 'z'.repeat(Number(args[0] ?? '0'));
+  }
+  if (op === 'delay') {
+    const ms = Number(args[0] ?? '0');
+    appendFileSync(process.env.STUB_LOG, 'begin:delay:' + ms + '\\n');
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    appendFileSync(process.env.STUB_LOG, 'end:delay:' + ms + '\\n');
+    return 'delayed';
+  }
+  if (op === 'fill') {
+    throw new Error('cannot fill ' + (args[1] ?? ''));
+  }
+  return op + ':' + args.join(',');
+}
+`;
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function withHome(home, callback) {
+  const previous = process.env.LPX_HOME;
+  process.env.LPX_HOME = home;
+  try {
+    return await callback();
+  } finally {
+    if (previous === undefined) {
+      delete process.env.LPX_HOME;
+    } else {
+      process.env.LPX_HOME = previous;
+    }
+  }
+}
+
+async function pathExists(filePath) {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function canConnect(socketPath) {
+  return new Promise((resolve) => {
+    const socket = createConnection({ path: socketPath });
+    let settled = false;
+    let timer;
+    const finish = (connected) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      socket.removeListener('connect', onConnect);
+      socket.removeListener('error', onError);
+      socket.destroy();
+      resolve(connected);
+    };
+    const onConnect = () => finish(true);
+    const onError = () => finish(false);
+    socket.on('error', () => {});
+    timer = setTimeout(() => finish(false), 200);
+    socket.once('connect', onConnect);
+    socket.once('error', onError);
+  });
+}
+
+async function waitForSocket(socketPath, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await canConnect(socketPath)) {
+      return;
+    }
+    await sleep(20);
+  }
+  throw new Error(`socket did not become ready: ${socketPath}`);
+}
+
+async function waitForLog(logPath, needle, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const text = await readFile(logPath, 'utf8').catch(() => '');
+    if (text.includes(needle)) {
+      return text;
+    }
+    await sleep(20);
+  }
+  throw new Error(`log did not contain ${needle}`);
+}
+
+function waitForChildExit(child, timeoutMs = 5000) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(child.exitCode);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.removeListener('exit', onExit);
+      reject(new Error('daemon did not exit'));
+    }, timeoutMs);
+    const onExit = (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    };
+    child.once('exit', onExit);
+  });
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+async function waitForPidGone(pid, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) {
+      return;
+    }
+    await sleep(25);
+  }
+  throw new Error(`daemon pid ${pid} did not exit`);
+}
+
+async function startStubDaemon({ idleMs }) {
+  const root = await mkdtemp(path.join(tmpdir(), 'lpx-stub-daemon-'));
+  const daemonDirectory = path.join(root, 'daemon');
+  const home = path.join(root, 'home');
+  const logPath = path.join(root, 'stub.log');
+  await mkdir(daemonDirectory, { recursive: true });
+  await copyFile(daemonSource, path.join(daemonDirectory, 'daemon.js'));
+  await writeFile(path.join(daemonDirectory, 'runtime.js'), STUB_RUNTIME);
+  await writeFile(path.join(daemonDirectory, 'page.js'), STUB_PAGE);
+  const child = spawn(process.execPath, [path.join(daemonDirectory, 'daemon.js')], {
+    env: {
+      ...process.env,
+      LPX_HOME: home,
+      LPX_IDLE_MS: String(idleMs),
+      STUB_LOG: logPath,
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  try {
+    await waitForSocket(path.join(home, 'daemon.sock'));
+  } catch (error) {
+    child.kill('SIGKILL');
+    await waitForChildExit(child, 2000).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+    throw new Error(`${error.message}\n${stderr}`);
+  }
+  return {
+    root,
+    home,
+    logPath,
+    child,
+    async cleanup() {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await waitForChildExit(child, 2000).catch(() => {});
+      }
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test('session ops are isolated, serialized, bounded, and redact fill input', async () => {
+  const daemon = await startStubDaemon({ idleMs: 60000 });
+  try {
+    await withHome(daemon.home, async () => {
+      assert.equal(await request('alpha', 'echo', ['hello']), 'hello');
+      assert.equal(await request('beta', 'echo', ['world']), 'world');
+      assert.equal(await request('observer', 'sessions', []), 'alpha\nbeta');
+
+      const first = request('alpha', 'delay', ['120']);
+      await waitForLog(daemon.logPath, 'begin:delay:120');
+      const second = request('alpha', 'delay', ['10']);
+      assert.deepEqual(await Promise.all([first, second]), ['delayed', 'delayed']);
+      const delayLog = await readFile(daemon.logPath, 'utf8');
+      const beginLong = delayLog.indexOf('begin:delay:120');
+      const endLong = delayLog.indexOf('end:delay:120');
+      const beginShort = delayLog.indexOf('begin:delay:10');
+      const endShort = delayLog.indexOf('end:delay:10');
+      assert.ok(
+        beginLong >= 0 && endLong > beginLong && beginShort > endLong && endShort > beginShort,
+        delayLog,
+      );
+
+      const statePath = path.join(daemon.root, 'state.json');
+      assert.equal(await request('alpha', 'import', [statePath]), '');
+      assert.equal(await request('alpha', 'export', [statePath]), '');
+      assert.equal(await request('alpha', 'clear', []), '');
+      const runtimeLog = await readFile(daemon.logPath, 'utf8');
+      assert.ok(runtimeLog.includes(`import:alpha:${statePath}`), runtimeLog);
+      assert.ok(runtimeLog.includes(`export:alpha:${statePath}`), runtimeLog);
+      assert.ok(runtimeLog.includes('clear:alpha'), runtimeLog);
+
+      await assert.rejects(
+        request('alpha', 'export', ['relative-state.json']),
+        /requires an absolute path/,
+      );
+
+      const large = 'z'.repeat(256 * 1024);
+      assert.equal(await request('beta', 'large', [String(large.length)]), large);
+      await assert.rejects(request('beta', 'echo', ['x'.repeat(70 * 1024)]), /request too large/);
+
+      const secret = 'super-secret-fill-value';
+      await assert.rejects(request('alpha', 'fill', ['#input', secret]), (error) => {
+        assert.ok(error instanceof Error);
+        assert.ok(!error.message.includes(secret), error.message);
+        assert.ok(error.message.includes('[redacted]'), error.message);
+        return true;
+      });
+
+      assert.equal(await request('alpha', 'close', []), '');
+      assert.equal(await request('observer', 'sessions', []), 'beta');
+      await assert.rejects(request('../escape', 'sessions', []), /invalid session name/);
+    });
+  } finally {
+    await daemon.cleanup();
+  }
+});
+
+test('idle timeout closes idle sessions and exits daemon', async () => {
+  const daemon = await startStubDaemon({ idleMs: 1000 });
+  try {
+    await withHome(daemon.home, async () => {
+      assert.equal(await request('alpha', 'echo', ['a']), 'a');
+      await sleep(700);
+      assert.equal(await request('beta', 'echo', ['b']), 'b');
+      assert.equal(await request('observer', 'sessions', []), 'alpha\nbeta');
+      await sleep(250);
+
+      let sawAlphaGone = false;
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const sessions = await request('observer', 'sessions', []);
+        if (!sessions.split('\n').includes('alpha')) {
+          assert.equal(sessions, 'beta');
+          sawAlphaGone = true;
+          break;
+        }
+        await sleep(30);
+      }
+      assert.equal(sawAlphaGone, true);
+
+      const code = await waitForChildExit(daemon.child, 5000);
+      assert.equal(code, 0);
+      const log = await readFile(daemon.logPath, 'utf8');
+      assert.match(log, /close:alpha/);
+      assert.match(log, /close:beta/);
+      assert.equal(await pathExists(path.join(daemon.home, 'daemon.sock')), false);
+      assert.equal(await pathExists(path.join(daemon.home, 'daemon.lock')), false);
+    });
+  } finally {
+    await daemon.cleanup();
+  }
+});
+
+test('stop flushes in-flight work and exits daemon', async () => {
+  const daemon = await startStubDaemon({ idleMs: 60000 });
+  try {
+    await withHome(daemon.home, async () => {
+      const inflight = request('alpha', 'delay', ['200']);
+      await waitForLog(daemon.logPath, 'begin:delay:200');
+      const stopping = request('observer', 'stop', []);
+      const [delayed, stopped] = await Promise.all([inflight, stopping]);
+      assert.equal(delayed, 'delayed');
+      assert.equal(stopped, '');
+
+      const code = await waitForChildExit(daemon.child, 5000);
+      assert.equal(code, 0);
+      const log = await readFile(daemon.logPath, 'utf8');
+      assert.match(log, /close:alpha/);
+      assert.equal(await pathExists(path.join(daemon.home, 'daemon.sock')), false);
+      assert.equal(await pathExists(path.join(daemon.home, 'daemon.lock')), false);
+    });
+  } finally {
+    await daemon.cleanup();
+  }
+});
+
+test('SIGTERM gracefully closes sessions and cleans up', async () => {
+  const daemon = await startStubDaemon({ idleMs: 60000 });
+  try {
+    await withHome(daemon.home, async () => {
+      assert.equal(await request('alpha', 'echo', ['a']), 'a');
+      assert.equal(await request('observer', 'sessions', []), 'alpha');
+      daemon.child.kill('SIGTERM');
+
+      const code = await waitForChildExit(daemon.child, 5000);
+      assert.equal(code, 0);
+      const log = await readFile(daemon.logPath, 'utf8');
+      assert.match(log, /close:alpha/);
+      assert.equal(await pathExists(path.join(daemon.home, 'daemon.sock')), false);
+      assert.equal(await pathExists(path.join(daemon.home, 'daemon.lock')), false);
+    });
+  } finally {
+    await daemon.cleanup();
+  }
+});
+
+test('concurrent client requests share one daemon startup', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'lpx-concurrent-'));
+  let pid;
+  try {
+    await withHome(home, async () => {
+      const results = await Promise.all(
+        Array.from({ length: 12 }, (_, index) => request(`s${index}`, 'sessions', [])),
+      );
+      assert.deepEqual(
+        results,
+        Array.from({ length: 12 }, () => ''),
+      );
+
+      const socketPath = path.join(home, 'daemon.sock');
+      const lockPath = path.join(home, 'daemon.lock');
+      assert.equal(await pathExists(socketPath), true);
+      assert.equal(await pathExists(lockPath), true);
+      const lock = JSON.parse(await readFile(lockPath, 'utf8'));
+      assert.equal(typeof lock.pid, 'number');
+      pid = lock.pid;
+      assert.equal(isAlive(pid), true);
+
+      await sleep(150);
+      assert.equal(await request('observer', 'sessions', []), '');
+      assert.equal(await request('observer', 'stop', []), '');
+      await waitForPidGone(pid, 5000);
+      assert.equal(await pathExists(socketPath), false);
+      assert.equal(await pathExists(lockPath), false);
+    });
+  } finally {
+    if (typeof pid === 'number' && isAlive(pid)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Best-effort test cleanup.
+      }
+      await waitForPidGone(pid, 2000).catch(() => {});
+    }
+    await rm(home, { recursive: true, force: true });
+  }
+});
