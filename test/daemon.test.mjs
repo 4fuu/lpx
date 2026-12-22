@@ -612,22 +612,29 @@ test('cold stop does not spawn and startup permission failures surface promptly'
   }
 });
 
-test('stop propagates socket permission errors and cleans up after mode restore', async () => {
+test('stop and session list propagate socket permission errors after mode restore', async () => {
   const daemon = await startStubDaemon({ idleMs: 60000 });
+  const skipModeCheck = typeof process.getuid === 'function' && process.getuid() === 0;
   try {
     await withHome(daemon.home, async () => {
       const socketPath = path.join(daemon.home, 'daemon.sock');
       const lockPath = path.join(daemon.home, 'daemon.lock');
+      const spawnLockPath = path.join(daemon.home, 'daemon.start.lock');
       const lock = JSON.parse(await readFile(lockPath, 'utf8'));
       await chmod(socketPath, 0o000);
       try {
-        await assert.rejects(request('observer', 'stop', []), (error) => {
-          assert.ok(error instanceof Error);
-          assert.match(error.message, /EACCES|permission denied/i);
-          return true;
-        });
-        assert.equal(isAlive(lock.pid), true);
-        assert.equal(await pathExists(socketPath), true);
+        if (!skipModeCheck) {
+          const assertPermissionError = (error) => {
+            assert.ok(error instanceof Error);
+            assert.match(error.message, /EACCES|permission denied/i);
+            return true;
+          };
+          await assert.rejects(request('observer', 'stop', []), assertPermissionError);
+          await assert.rejects(request('observer', 'sessions', []), assertPermissionError);
+          assert.equal(isAlive(lock.pid), true);
+          assert.equal(await pathExists(socketPath), true);
+          assert.equal(await pathExists(spawnLockPath), false);
+        }
       } finally {
         await chmod(socketPath, 0o600);
       }
