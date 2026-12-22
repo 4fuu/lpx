@@ -52,16 +52,19 @@ SESSION, DAEMON, AND COOKIE STATE
   session list          List active session names, sorted, one per line.
   session close NAME    Close NAME (uses NAME, not --session); flush cookies.
   stop                  Flush all sessions and stop the local daemon.
-  state import FILE     Close live page, validate FILE, replace cookies.
-  state export FILE     Close live page, write current cookies to FILE.
-  state clear           Close live page, persist empty cookies [].
-      FILE resolves to an absolute path from the current directory. Each state
-      command ends the live page. State is only a CDP/Puppeteer cookie JSON
-      array capped at 1 MiB; cookie objects need string name, value, domain,
-      path and optional expires, httpOnly, secure, session, sameSite.
-      Only cookies persist across restarts: no localStorage, sessionStorage,
-      DOM, JS, history, or snapshot IDs. Export files contain secrets; protect
-      them, use regular file targets, and avoid shared or temporary locations.
+  state import FILE     Validate FILE, then close live page and replace cookies.
+  state export FILE     Validate FILE, then close live page and overwrite FILE.
+  state clear           Close live page and persist empty cookies [].
+      Invalid import/export FILE leaves the live page intact; valid state
+      operations end it. FILE resolves to an absolute path from the current
+      directory. Export overwrites existing regular files, refuses non-regular
+      targets, and cannot target internal LPX files (socket, lock, session
+      cookie files). State is only a CDP/Puppeteer cookie JSON array capped at
+      1 MiB; cookie objects need string name, value, domain, path and optional
+      expires, httpOnly, secure, session, sameSite. Only cookies persist across
+      restarts: no localStorage, sessionStorage, DOM, JS, history, or snapshot
+      IDs. Export files contain secrets; protect them and avoid shared or
+      temporary locations.
 
 DEFAULTS, LIMITS, AND STORAGE
   Session default: default. Idle close: 15 minutes (flushes cookies).
@@ -80,9 +83,9 @@ WORKFLOWS
                           lpx session list; lpx session close work
   Secret fill (env only): printf '%s' "$LPX_SECRET" | lpx fill '#password' --stdin
                           lpx press Enter
-  Cookie state:           lpx state export "$HOME/.lpx/work-cookies.json"
-                          lpx state import "$HOME/.lpx/work-cookies.json"
-                          lpx state clear
+  Cookie state:           lpx --session work state export "$HOME/.lpx/work-cookies.json"
+                          lpx --session work state import "$HOME/.lpx/work-cookies.json"
+                          lpx --session work state clear
   Stop everything:        lpx stop
 
 NATIVE PASSTHROUGH

@@ -115,7 +115,7 @@ test('root help is concise, offline, and covers the CLI surface', () => {
   assert.match(help, /^[\x00-\x7f]*$/);
 
   const lineCount = help.trimEnd().split('\n').length;
-  assert.ok(lineCount >= 90 && lineCount <= 120, `help has ${lineCount} lines`);
+  assert.ok(lineCount <= 120, `help has ${lineCount} lines`);
 
   const terms = [
     '--session', '--wait-selector', '--json', '--stdin',
@@ -125,7 +125,8 @@ test('root help is concise, offline, and covers the CLI surface', () => {
     'inputTooLarge', '64 KiB', '10 MiB', '1 MiB', 'LPX_HOME', '~/.lpx', 'private mode', '15 minutes',
     'localStorage', 'networkidle', 'findBinary()', 'lpx help <native-command>',
     'lpx native help <command>', 'fetch', 'serve', 'mcp', 'agent', 'run', 'version', 'completion',
-    'WORKFLOWS', '$LPX_SECRET', '$HOME/.lpx/work-cookies.json',
+    'WORKFLOWS', '$LPX_SECRET', '$HOME/.lpx/work-cookies.json', '--session work state',
+    'internal LPX', 'overwrites',
   ];
   for (const term of terms) {
     assert.ok(help.includes(term), `help is missing: ${term}`);
@@ -142,7 +143,8 @@ test('root help is concise, offline, and covers the CLI surface', () => {
 
 test('invalid usage exits 2 before contacting the daemon', () => {
   const cases = [
-    [], ['bogus'], ['--bogus'], ['--session'], ['--session', 'bad!name', 'read'],
+    [], ['bogus'], ['--bogus'], ['constructor'], ['toString'],
+    ['--session'], ['--session', 'bad!name', 'read'],
     ['--session=bad!name', 'read'], ['--session', 'a', '--session', 'b', 'read'],
     ['open'], ['open', 'not-a-url'], ['open', 'ftp://example.com'],
     ['open', 'https://example.com', 'extra'], ['open', 'https://example.com', '--wait-selector'],

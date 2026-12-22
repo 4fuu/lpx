@@ -267,8 +267,7 @@ function parseCommand(argv: string[]): Outcome {
   if (NATIVE_COMMANDS.has(command)) {
     usage(`native command '${command}' must be invoked directly without LPX global options; run lpx ${command}`);
   }
-  const handler = COMMANDS[command];
-  if (handler !== undefined) return handler(session, rest);
+  if (Object.hasOwn(COMMANDS, command)) return COMMANDS[command]!(session, rest);
   return usage(command.startsWith('-') ? `unknown option '${command}'` : `unknown command '${command}'`);
 }
 
