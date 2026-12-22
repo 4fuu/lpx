@@ -46,6 +46,19 @@ const ARTICLES = {
   }
 }
 
+const NOT_FOUND_ARTICLE = {
+  title: 'Missing Article 404',
+  author: 'Error Fixture',
+  date: '2026-01-03',
+  body: [
+    'This article-shaped error page is returned with an HTTP 404 status, yet it still contains a heading, byline, date, and several prose paragraphs that look like a real publication article.',
+    'A reader that ignores the failed navigation could extract this prose and report a successful article even though the server returned an error status for the requested URL.',
+    'The page shell keeps the error content in the live browser document after the navigation tool rejects, so later reads without a URL must remember that the current page failed.',
+    'Inspecting the raw HTML or markdown remains useful for diagnosing the error page, but the read operation must refuse to treat the failed page as valid article content until a later navigation succeeds.',
+    'This final paragraph gives the extraction model enough natural language signals that it would classify the error page as an article if the failed navigation state were forgotten.'
+  ]
+}
+
 function articleHtml(article, n) {
   const paragraphs = article.body.map((p) => `<p>${p}</p>`).join('')
   return `<article id="article" data-article="${n}"><h1 id="article-title" data-article="${n}">${article.title}</h1><p class="byline">By <span class="author">${article.author}</span></p><time id="article-date" datetime="${article.date}">${article.date}</time><div id="article-body">${paragraphs}</div><nav><button id="next" type="button">Next article</button><button id="next-delayed" type="button">Delayed next article</button></nav></article>`
@@ -135,6 +148,10 @@ function title404Html() {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>HTTP 404 Explained</title></head><body><main><h1>HTTP 404 Explained</h1><button id="go" type="button">Go</button><div id="out"></div></main><script>document.getElementById('go').addEventListener('click', function () { document.getElementById('out').textContent = 'clicked'; });</script></body></html>`
 }
 
+function notFoundArticleHtml() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Missing Article 404</title></head><body>${articleHtml(NOT_FOUND_ARTICLE, 404)}</body></html>`
+}
+
 async function startFixtureServer() {
   const requests = []
   const server = http.createServer(async (req, res) => {
@@ -157,8 +174,11 @@ async function startFixtureServer() {
     if (url.pathname === '/title404') return html(title404Html())
     const statusMatch = url.pathname.match(/^\/status\/(404|500)$/)
     if (statusMatch) {
-      res.writeHead(Number(statusMatch[1]), { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><html><body><h1>Status ${statusMatch[1]}</h1></body></html>`)
+      const status = Number(statusMatch[1])
+      res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(status === 404
+        ? notFoundArticleHtml()
+        : '<!doctype html><html><body><h1>Status 500</h1></body></html>')
       return
     }
     if (url.pathname === '/article' || /^\/article\/\d+$/.test(url.pathname)) {
@@ -202,6 +222,9 @@ function tracked(runtime) {
   const calls = []
   return {
     calls,
+    get active() {
+      return runtime.active
+    },
     call(tool, args) {
       calls.push({ tool, args })
       return runtime.call(tool, args)
@@ -421,6 +444,71 @@ test('read URL navigates once and no-page errors map to NO_PAGE', async () => {
     assert.equal(parsed.title, 'Fixture Article One')
     assert.equal(server.requests.filter((request) => request.path !== '/api/article').length, beforeDocs + 1)
     assert.deepEqual(page.calls.slice(-3).map((call) => call.tool), ['goto', 'getUrl', 'html'])
+  })
+})
+
+test('failed HTTP navigation blocks read until recovery, stays isolated, and clears after close', async () => {
+  await withRuntime(async (runtimeA) => {
+    await withRuntime(async (runtimeB) => {
+      const pageA = tracked(runtimeA)
+      await assert.rejects(runPage(pageA, 'read', [`${server.origin}/status/404`]), (error) => {
+        assert.equal(error.code, 'HTTP_ERROR')
+        assert.match(error.message, /HTTP 404/)
+        return true
+      })
+
+      const requestsAfterFailure = requestCount()
+      const html = await runPage(pageA, 'html', [])
+      assert.match(html, /Missing Article 404/)
+      const markdown = await runPage(pageA, 'markdown', [])
+      assert.match(markdown, /# Missing Article 404/)
+      assert.equal(requestCount(), requestsAfterFailure)
+
+      const callsBeforeRejectedRead = pageA.calls.length
+      for (const args of [[], ['--json']]) {
+        await assert.rejects(runPage(pageA, 'read', args), (error) => {
+          assert.equal(error.code, 'HTTP_ERROR')
+          assert.match(error.message, /HTTP 404/)
+          return true
+        })
+      }
+      assert.equal(pageA.calls.length, callsBeforeRejectedRead)
+
+      assert.equal(await runPage(runtimeB, 'open', [`${server.origin}/article?delay=50`]), 'Navigated. HTTP 200 OK.')
+      assert.match(await runPage(runtimeB, 'read', []), /first fixture article is rendered/)
+      await assert.rejects(runPage(pageA, 'read', []), (error) => {
+        assert.equal(error.code, 'HTTP_ERROR')
+        return true
+      })
+
+      assert.match(await runPage(pageA, 'read', [`${server.origin}/article?delay=50`]), /first fixture article is rendered/)
+      assert.match(await runPage(pageA, 'read', []), /first fixture article is rendered/)
+
+      await assert.rejects(runPage(pageA, 'open', [`${server.origin}/status/404`]), (error) => {
+        assert.equal(error.code, 'HTTP_ERROR')
+        return true
+      })
+      await assert.rejects(runPage(pageA, 'read', ['--json']), (error) => {
+        assert.equal(error.code, 'HTTP_ERROR')
+        return true
+      })
+      assert.equal(await runPage(pageA, 'open', [`${server.origin}/article?delay=50`]), 'Navigated. HTTP 200 OK.')
+      assert.match(await runPage(pageA, 'read', []), /first fixture article is rendered/)
+
+      await assert.rejects(runPage(pageA, 'open', [`${server.origin}/status/404`]), (error) => {
+        assert.equal(error.code, 'HTTP_ERROR')
+        return true
+      })
+      await runtimeA.close()
+      await assert.rejects(runPage(pageA, 'html', []), (error) => {
+        assert.equal(error.code, 'NO_PAGE')
+        return true
+      })
+      await assert.rejects(runPage(pageA, 'read', []), (error) => {
+        assert.equal(error.code, 'NO_PAGE')
+        return true
+      })
+    })
   })
 })
 

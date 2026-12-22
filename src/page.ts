@@ -2,6 +2,7 @@ import { extract } from 'webxtract'
 
 type Page = {
   call(tool: string, args?: object): Promise<string>
+  readonly active?: boolean
 }
 
 type CodedError = Error & { code?: string }
@@ -9,6 +10,13 @@ type CodedError = Error & { code?: string }
 type Target =
   | { selector: string }
   | { backendNodeId: number }
+
+type NavigationFailure = {
+  code: 'HTTP_ERROR'
+  detail: string
+}
+
+const navigationFailures = new WeakMap<object, NavigationFailure>()
 
 const NO_PAGE_PATTERN = /FrameNotLoaded|no page is loaded|NO_PAGE/i
 const HTTP_ERROR_PATTERN = /\bHTTP\s+([45]\d\d)\b/i
@@ -29,9 +37,15 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function withoutTitle(text: string): string {
-  const index = text.indexOf(', title:')
-  return index === -1 ? text : text.slice(0, index)
+function statusText(text: string): string {
+  const pageUrlIndex = text.lastIndexOf('Page url:')
+  if (pageUrlIndex !== -1) {
+    const rest = text.slice(pageUrlIndex)
+    const titleIndex = rest.indexOf(', title:')
+    return titleIndex === -1 ? rest : rest.slice(0, titleIndex)
+  }
+  const titleIndex = text.indexOf(', title:')
+  return titleIndex === -1 ? text : text.slice(0, titleIndex)
 }
 
 function normalizeError(error: unknown): Error {
@@ -39,7 +53,7 @@ function normalizeError(error: unknown): Error {
   if (NO_PAGE_PATTERN.test(message)) {
     return codedError('NO_PAGE', 'no page is loaded; run open first')
   }
-  const statusMessage = withoutTitle(message)
+  const statusMessage = statusText(message)
   const httpMatch = statusMessage.match(HTTP_ERROR_PATTERN)
   if (httpMatch) {
     return codedError('HTTP_ERROR', message)
@@ -51,14 +65,28 @@ function normalizeError(error: unknown): Error {
   return new Error(message)
 }
 
+function httpStatus(text: string): number | null {
+  const match = statusText(text).match(/\bHTTP\s+(\d{3})\b/)
+  return match ? Number(match[1]) : null
+}
+
 function checkActionText(text: string): void {
-  const statusText = withoutTitle(text)
-  if (TIMEOUT_PATTERN.test(statusText)) {
+  const status = statusText(text)
+  if (TIMEOUT_PATTERN.test(status)) {
     throw codedError('TIMEOUT', `Navigation timed out: ${text}`)
   }
-  if (HTTP_ERROR_PATTERN.test(statusText)) {
+  if (HTTP_ERROR_PATTERN.test(status)) {
     throw codedError('HTTP_ERROR', text)
   }
+}
+
+function finishAction(page: Page, text: string): string {
+  checkActionText(text)
+  const status = httpStatus(text)
+  if (status !== null && status < 400) {
+    clearNavigationFailure(page)
+  }
+  return text
 }
 
 async function callTool(page: Page, tool: string, args: object = {}): Promise<string> {
@@ -125,10 +153,40 @@ function redact(text: string, secret: string): string {
   return result
 }
 
+function pageActive(page: Page): boolean | undefined {
+  return typeof page.active === 'boolean' ? page.active : undefined
+}
+
+function clearNavigationFailure(page: Page): void {
+  navigationFailures.delete(page)
+}
+
+function getNavigationFailure(page: Page): NavigationFailure | undefined {
+  if (pageActive(page) === false) {
+    clearNavigationFailure(page)
+    return undefined
+  }
+  return navigationFailures.get(page)
+}
+
+function recordNavigationFailure(page: Page, error: Error): void {
+  const coded = error as CodedError
+  if (coded.code !== 'HTTP_ERROR') return
+  const prefix = 'HTTP_ERROR: '
+  const detail = error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message
+  navigationFailures.set(page, { code: 'HTTP_ERROR', detail })
+}
+
 async function navigate(page: Page, url: string): Promise<string> {
-  const result = await callTool(page, 'goto', { url, waitUntil: 'networkidle' })
-  checkActionText(result)
-  return result
+  try {
+    const result = await callTool(page, 'goto', { url, waitUntil: 'networkidle' })
+    checkActionText(result)
+    clearNavigationFailure(page)
+    return result
+  } catch (error) {
+    if (error instanceof Error) recordNavigationFailure(page, error)
+    throw error
+  }
 }
 
 async function open(page: Page, args: string[]): Promise<string> {
@@ -162,6 +220,11 @@ async function read(page: Page, args: string[]): Promise<string> {
   if (url !== undefined) {
     validateUrl(url, 'read')
     await navigate(page, url)
+  } else {
+    const failure = getNavigationFailure(page)
+    if (failure) {
+      throw codedError(failure.code, failure.detail)
+    }
   }
   if (waitSelector) {
     await callTool(page, 'waitForSelector', { selector: waitSelector })
@@ -193,9 +256,13 @@ async function snapshot(page: Page, args: string[]): Promise<string> {
 async function click(page: Page, args: string[]): Promise<string> {
   if (args.length !== 1) invalid('Usage: click CSS|@ID')
   const target = parseTarget(args[0], 'click')
-  const result = await callTool(page, 'click', target)
-  checkActionText(result)
-  return result
+  try {
+    const result = await callTool(page, 'click', target)
+    return finishAction(page, result)
+  } catch (error) {
+    if (error instanceof Error) recordNavigationFailure(page, error)
+    throw error
+  }
 }
 
 async function fill(page: Page, args: string[]): Promise<string> {
@@ -213,21 +280,31 @@ async function fill(page: Page, args: string[]): Promise<string> {
       safeError.code = (original as CodedError).code
     }
     if (original.name && original.name !== 'Error') safeError.name = original.name
-    throw normalizeError(safeError)
+    const normalized = normalizeError(safeError)
+    recordNavigationFailure(page, normalized)
+    throw normalized
   }
   if (typeof result !== 'string') {
     throw new TypeError('Tool fill returned a non-string result')
   }
   const safeResult = redact(result, value)
-  checkActionText(safeResult)
-  return safeResult
+  try {
+    return finishAction(page, safeResult)
+  } catch (error) {
+    if (error instanceof Error) recordNavigationFailure(page, error)
+    throw error
+  }
 }
 
 async function press(page: Page, args: string[]): Promise<string> {
   if (args.length !== 1 || !args[0]) invalid('Usage: press KEY')
-  const result = await callTool(page, 'press', { key: args[0] })
-  checkActionText(result)
-  return result
+  try {
+    const result = await callTool(page, 'press', { key: args[0] })
+    return finishAction(page, result)
+  } catch (error) {
+    if (error instanceof Error) recordNavigationFailure(page, error)
+    throw error
+  }
 }
 
 async function scroll(page: Page, args: string[]): Promise<string> {
@@ -248,9 +325,13 @@ async function scroll(page: Page, args: string[]): Promise<string> {
   const targetY = args[0] === 'down'
     ? Math.max(0, currentY + viewport)
     : Math.max(0, currentY - viewport)
-  const result = await callTool(page, 'scroll', { y: targetY })
-  checkActionText(result)
-  return result
+  try {
+    const result = await callTool(page, 'scroll', { y: targetY })
+    return finishAction(page, result)
+  } catch (error) {
+    if (error instanceof Error) recordNavigationFailure(page, error)
+    throw error
+  }
 }
 
 async function wait(page: Page, args: string[]): Promise<string> {
@@ -279,6 +360,9 @@ export async function runPage(
 ): Promise<string> {
   if (!page || typeof page.call !== 'function') {
     invalid('page must provide call(tool, args)')
+  }
+  if (pageActive(page) === false) {
+    clearNavigationFailure(page)
   }
   if (typeof op !== 'string' || !op) {
     invalid('Operation is required')
