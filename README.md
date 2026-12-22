@@ -30,6 +30,8 @@ lpx --help
 
 To install from a checkout, run `npm ci` and then `npm install -g "./$(npm pack --silent)"` from the repository root.
 
+Maintainers: follow the [npm release guide](docs/release.md) for versioning, packaging, and verification.
+
 ## Quick start
 
 Extract the article “Go maps in action” as JSON:
