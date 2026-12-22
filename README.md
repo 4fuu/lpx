@@ -1,6 +1,13 @@
-# lpx
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
+    <img src="docs/assets/wordmark-light.svg" alt="lpx" width="310">
+  </picture>
+</p>
 
-Local browser CLI for agents. It drives Lightpanda through a local Unix-socket daemon, keeps named browser sessions with one live page each, and extracts article content with webxtract.
+lpx is a local browser CLI for agents. It uses [Lightpanda](https://github.com/lightpanda-io/browser) to render and interact with web pages. Each named session keeps one page live across commands.
+
+`lpx read` uses [webxtract](https://github.com/taehnkim/webxtract) to extract the title, authors, publication date, and article text from the rendered HTML. Its bundled machine learning model runs locally on your CPU. Extraction requires no separate model download, LLM, or external API.
 
 lpx is local-only: there is no remote sync or network fallback, and failed operations are not retried or replayed automatically. The package is version 0.1.0 and is not published to npm.
 
@@ -21,10 +28,10 @@ npm install -g ./4fuu-lpx-0.1.0.tgz
 
 ## Quick start
 
-Read an article and get structured extraction output:
+Extract the article “Go maps in action” as JSON:
 
 ```sh
-lpx read https://example.com --json
+lpx read https://go.dev/blog/maps --json
 ```
 
 `read` without a URL extracts the current live page without reloading it. `isArticle: false` is a successful extraction; inspect the result with `--json`, `markdown`, or `html`.
