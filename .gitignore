@@ -4,3 +4,4 @@ dist/
 .lpx-test-*/
 npm-debug.log*
 .DS_Store
+.amp/portals/*
