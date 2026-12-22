@@ -546,6 +546,7 @@ test('insecure or unsafe LPX_HOME is rejected before connecting', async () => {
     const longHome = path.join(root, 'x'.repeat(120));
     await withHome(longHome, async () => {
       await assert.rejects(request('session', 'sessions', []), /Unix socket path is too long/);
+      await assert.rejects(request('session', 'stop', []), /Unix socket path is too long/);
     });
     assert.equal(await pathExists(longHome), false);
   } finally {
@@ -608,6 +609,37 @@ test('cold stop does not spawn and startup permission failures surface promptly'
     assert.equal(await pathExists(missingHome), false);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('stop propagates socket permission errors and cleans up after mode restore', async () => {
+  const daemon = await startStubDaemon({ idleMs: 60000 });
+  try {
+    await withHome(daemon.home, async () => {
+      const socketPath = path.join(daemon.home, 'daemon.sock');
+      const lockPath = path.join(daemon.home, 'daemon.lock');
+      const lock = JSON.parse(await readFile(lockPath, 'utf8'));
+      await chmod(socketPath, 0o000);
+      try {
+        await assert.rejects(request('observer', 'stop', []), (error) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /EACCES|permission denied/i);
+          return true;
+        });
+        assert.equal(isAlive(lock.pid), true);
+        assert.equal(await pathExists(socketPath), true);
+      } finally {
+        await chmod(socketPath, 0o600);
+      }
+
+      assert.equal(await request('observer', 'stop', []), '');
+      const code = await waitForChildExit(daemon.child, 5000);
+      assert.equal(code, 0);
+      assert.equal(await pathExists(socketPath), false);
+      assert.equal(await pathExists(lockPath), false);
+    });
+  } finally {
+    await daemon.cleanup();
   }
 });
 
