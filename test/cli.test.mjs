@@ -122,11 +122,14 @@ test('root help is concise, offline, and covers the CLI surface', () => {
     'open', 'read', 'html', 'markdown', 'snapshot', 'click', 'fill', 'press', 'scroll', 'wait', 'back',
     'close', 'session list', 'session close', 'stop', 'state import', 'state export', 'state clear',
     'bodyText', 'authors', 'publishedAt', 'isArticle', 'NO_PAGE', 'NO_HISTORY', 'TIMEOUT', 'HTTP_ERROR',
-    'inputTooLarge', '64 KiB', '10 MiB', '1 MiB', 'LPX_HOME', '~/.lpx', 'private mode', '15 minutes',
-    'localStorage', 'networkidle', 'findBinary()', 'lpx help <native-command>',
-    'lpx native help <command>', 'fetch', 'serve', 'mcp', 'agent', 'run', 'version', 'completion',
-    'WORKFLOWS', '$LPX_SECRET', '$HOME/.lpx/work-cookies.json', '--session work state',
-    'internal LPX', 'overwrites',
+    'NavigationTimeout', 'NodeNotFound', 'html exceeds the 10 MB limit', 'new navigation',
+    'missing export parent', 'write failures', '64 KiB', '10 MiB', '1 MiB', 'LPX_HOME', '~/.lpx',
+    'private mode', '15 minutes', 'LPX_IDLE_MS', '107 bytes', '103',
+    'Unix socket path is too long', 'localStorage', 'networkidle',
+    'findBinary()', 'lpx help <native-command>', 'lpx native help <command>', 'fetch', 'serve',
+    'mcp', 'agent', 'run', 'version', 'completion', '--no-llm', 'WORKFLOWS', '$LPX_SECRET',
+    '$HOME/.lpx/work-cookies.json', '--session work state', 'internal LPX', 'overwrites',
+    'non-exported', 'inspect',
   ];
   for (const term of terms) {
     assert.ok(help.includes(term), `help is missing: ${term}`);
