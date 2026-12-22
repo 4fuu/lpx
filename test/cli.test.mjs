@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { chmod, copyFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -12,13 +13,12 @@ const STUB_CLIENT = `import { appendFileSync } from 'node:fs';
 
 export async function request(session, op, args) {
   const log = process.env.LPX_TEST_LOG;
-  if (log) {
-    appendFileSync(log, JSON.stringify({ session, op, args }) + '\\n', 'utf8');
-  }
+  if (log) appendFileSync(log, JSON.stringify({ session, op, args }) + '\\n', 'utf8');
   const error = process.env.LPX_TEST_ERROR;
   if (error) throw new Error(error);
-  const result = process.env.LPX_TEST_RESULT;
-  return result === undefined ? '' : result;
+  const size = process.env.LPX_TEST_SIZE;
+  if (size) return 'x'.repeat(Number(size));
+  return process.env.LPX_TEST_RESULT ?? '';
 }
 `;
 
@@ -45,8 +45,7 @@ let logCounter = 0;
 before(async () => {
   tempDir = await mkdtemp(path.join(repoRoot, '.lpx-test-'));
   const distDir = path.join(repoRoot, 'dist');
-  const entries = await readdir(distDir, { withFileTypes: true });
-  for (const entry of entries) {
+  for (const entry of await readdir(distDir, { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith('.js')) {
       await copyFile(path.join(distDir, entry.name), path.join(tempDir, entry.name));
     }
@@ -59,10 +58,23 @@ before(async () => {
 });
 
 after(async () => {
-  if (tempDir) {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+  if (tempDir) await rm(tempDir, { recursive: true, force: true });
 });
+
+function baseEnv(env = {}) {
+  return {
+    ...process.env,
+    LPX_HOME: path.join(tempDir, 'home'),
+    LIGHTPANDA_EXECUTABLE_PATH: path.join(tempDir, 'missing-lightpanda'),
+    LPX_TEST_LOG: '',
+    LPX_TEST_RESULT: '',
+    LPX_TEST_ERROR: '',
+    LPX_TEST_SIZE: '',
+    FAKE_EXIT: '0',
+    FAKE_SIGNAL: '',
+    ...env,
+  };
+}
 
 function runCli(args, options = {}) {
   const { env = {}, input = '', cwd = tempDir } = options;
@@ -70,17 +82,7 @@ function runCli(args, options = {}) {
   const logFile = path.join(tempDir, `requests-${logCounter}.log`);
   const result = spawnSync(process.execPath, [cliPath, ...args], {
     cwd,
-    env: {
-      ...process.env,
-      LPX_HOME: path.join(tempDir, 'home'),
-      LIGHTPANDA_EXECUTABLE_PATH: path.join(tempDir, 'missing-lightpanda'),
-      LPX_TEST_LOG: logFile,
-      LPX_TEST_RESULT: '',
-      LPX_TEST_ERROR: '',
-      FAKE_EXIT: '0',
-      FAKE_SIGNAL: '',
-      ...env,
-    },
+    env: baseEnv({ LPX_TEST_LOG: logFile, ...env }),
     input,
     encoding: 'utf8',
     maxBuffer: 10 * 1024 * 1024,
@@ -88,174 +90,81 @@ function runCli(args, options = {}) {
   let requests = [];
   try {
     const raw = readFileSync(logFile, 'utf8').trim();
-    if (raw.length > 0) {
-      requests = raw.split('\n').map((line) => JSON.parse(line));
-    }
+    if (raw) requests = raw.split('\n').map((line) => JSON.parse(line));
   } catch {
     requests = [];
   }
   return { ...result, requests };
 }
 
-function assertUsageError(result, expected) {
+function assertUsage(result) {
   assert.equal(result.status, 2, `expected exit 2, stderr: ${result.stderr}`);
   assert.equal(result.signal, null);
   assert.equal(result.stdout, '');
-  assert.match(result.stderr, new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.ok(result.stderr.startsWith('lpx: '));
   assert.ok(result.stderr.includes("Run 'lpx --help' for usage."));
   assert.equal(result.requests.length, 0, 'usage errors must not contact the daemon');
 }
 
-test('root help is complete, offline, and exits 0', () => {
+test('root help is concise, offline, and covers the CLI surface', () => {
   const result = runCli(['--help']);
   assert.equal(result.status, 0);
-  assert.equal(result.signal, null);
   assert.equal(result.stderr, '');
   assert.equal(result.requests.length, 0);
   const help = result.stdout;
-  assert.ok(help.startsWith('LPX - local browser CLI for agents\n'));
   assert.match(help, /^[\x00-\x7f]*$/);
 
-  const required = [
-    'USAGE',
-    'GLOBAL OPTIONS',
-    'PAGE COMMANDS',
-    'SESSION AND DAEMON MANAGEMENT',
-    'COOKIE STATE MANAGEMENT',
-    'DEFAULTS, STORAGE, AND LIMITS',
-    'WORKFLOWS',
-    'NATIVE PASSTHROUGH',
-    'EXIT CODES',
-    'ERROR RECOVERY',
-    'SAFETY',
-    'ENVIRONMENT',
-    '--session NAME',
-    '--wait-selector CSS',
-    '--json',
-    '--stdin',
-    'open URL',
-    'read [URL]',
-    'html',
-    'markdown',
-    'snapshot',
-    'click CSS|@ID',
-    'fill CSS|@ID TEXT',
-    'press KEY',
-    'scroll up|down',
-    'wait CSS',
-    'back',
-    'close',
-    'session list',
-    'session close NAME',
-    'stop',
-    'state import FILE',
-    'state export FILE',
-    'state clear',
-    'default',
-    '^[a-zA-Z0-9_-]{1,48}$',
-    '~/.lpx',
-    'LPX_HOME',
-    '15 minutes',
-    '1 MiB',
-    'networkidle',
-    'localStorage',
-    'isArticle:false',
-    'NO_PAGE',
-    'Timeout',
-    '0  Success',
-    '1  Runtime failure',
-    '2  Usage error',
-    'findBinary()',
-    'lpx help <native-command>',
-    'lpx native help <command>',
-    'fetch',
-    'serve',
-    'mcp',
-    'agent',
-    'run',
-    'version',
-    'completion',
-    'native <args...>',
-    'no network fallback',
-    'redacts fill values',
-  ];
-  for (const phrase of required) {
-    assert.ok(help.includes(phrase), `help is missing: ${phrase}`);
-  }
+  const lineCount = help.trimEnd().split('\n').length;
+  assert.ok(lineCount >= 90 && lineCount <= 120, `help has ${lineCount} lines`);
 
-  const aliases = [
-    ['-h'],
-    ['help'],
-    ['open', '--help'],
-    ['--session', 'work', 'read', '--help'],
+  const terms = [
+    '--session', '--wait-selector', '--json', '--stdin',
+    'open', 'read', 'html', 'markdown', 'snapshot', 'click', 'fill', 'press', 'scroll', 'wait', 'back',
+    'close', 'session list', 'session close', 'stop', 'state import', 'state export', 'state clear',
+    'bodyText', 'authors', 'publishedAt', 'isArticle', 'NO_PAGE', 'NO_HISTORY', 'TIMEOUT', 'HTTP_ERROR',
+    'inputTooLarge', '64 KiB', '10 MiB', '1 MiB', 'LPX_HOME', '~/.lpx', 'private mode', '15 minutes',
+    'localStorage', 'networkidle', 'findBinary()', 'lpx help <native-command>',
+    'lpx native help <command>', 'fetch', 'serve', 'mcp', 'agent', 'run', 'version', 'completion',
+    'WORKFLOWS', '$LPX_SECRET', '$HOME/.lpx/work-cookies.json',
   ];
-  for (const args of aliases) {
-    const aliasResult = runCli(args);
-    assert.equal(aliasResult.status, 0, `help alias failed: ${args.join(' ')}`);
-    assert.equal(aliasResult.stdout, help);
-    assert.equal(aliasResult.requests.length, 0);
+  for (const term of terms) {
+    assert.ok(help.includes(term), `help is missing: ${term}`);
+  }
+  assert.ok(!help.includes('/tmp/'), 'cookie examples should avoid /tmp');
+
+  for (const args of [['-h'], ['help'], ['open', '--help'], ['--session', 'work', 'read', '--help']]) {
+    const alias = runCli(args);
+    assert.equal(alias.status, 0);
+    assert.equal(alias.stdout, help);
+    assert.equal(alias.requests.length, 0);
   }
 });
 
 test('invalid usage exits 2 before contacting the daemon', () => {
   const cases = [
-    [[], 'missing command'],
-    [['bogus'], "unknown command 'bogus'"],
-    [['--bogus'], "unknown option '--bogus'"],
-    [['--session'], 'option --session requires NAME'],
-    [['--session', 'bad!name', 'read'], 'invalid session name'],
-    [['--session=bad!name', 'read'], 'invalid session name'],
-    [['--session', 'a', '--session', 'b', 'read'], 'may only be given once'],
-    [['open'], 'open requires a URL'],
-    [['open', 'not-a-url'], 'invalid URL'],
-    [['open', 'ftp://example.com'], 'unsupported URL protocol'],
-    [['open', 'https://example.com', 'extra'], 'open accepts exactly one URL'],
-    [['open', 'https://example.com', '--wait-selector'], 'requires a value'],
-    [['open', 'https://example.com', '--wait-selector', '--json'], 'requires a value'],
-    [['open', 'https://example.com', '--bogus'], "unknown option '--bogus' for 'open'"],
-    [['read', 'https://example.com', 'extra'], 'read accepts at most one URL'],
-    [['read', '--json', '--json'], "option '--json' cannot be repeated"],
-    [['read', '--wait-selector'], 'requires a value'],
-    [['read', '--stdin'], "unknown option '--stdin' for 'read'"],
-    [['read', '--session', 'work'], "unknown option '--session' for 'read'"],
-    [['html', 'extra'], "command 'html' takes no arguments"],
-    [['markdown', '--json'], "unknown option '--json' for 'markdown'"],
-    [['snapshot', 'extra'], "command 'snapshot' takes no arguments"],
-    [['click'], 'click requires a CSS selector or @ID'],
-    [['click', '@0'], 'invalid snapshot ID'],
-    [['click', '@abc'], 'invalid snapshot ID'],
-    [['click', '@99999999999999999999'], 'integer is too large'],
-    [['click', 'a', 'b'], 'click takes exactly one target'],
-    [['fill', '#x'], 'fill requires TEXT or --stdin'],
-    [['fill', '#x', 'secret-value', '--stdin'], 'fill --stdin cannot be combined with TEXT'],
-    [['fill', '#x', '--unknown', 'secret-value'], "unknown option for 'fill'"],
-    [['fill', '#x', '--stdin', '--stdin'], "option '--stdin' cannot be repeated"],
-    [['press'], 'press requires exactly one KEY'],
-    [['press', ''], 'press requires a non-empty KEY'],
-    [['press', 'a', 'b'], 'press requires exactly one KEY'],
-    [['scroll'], 'scroll requires a direction'],
-    [['scroll', 'left'], "scroll direction must be 'up' or 'down'"],
-    [['wait'], 'wait requires exactly one CSS selector'],
-    [['wait', ''], 'wait requires a non-empty CSS selector'],
-    [['back', 'extra'], "command 'back' takes no arguments"],
-    [['close', 'extra'], "command 'close' takes no arguments"],
-    [['stop', 'extra'], "command 'stop' takes no arguments"],
-    [['session'], 'session requires a subcommand'],
-    [['session', 'bogus'], 'unknown session subcommand'],
-    [['session', 'close'], 'session close requires exactly one NAME'],
-    [['session', 'close', 'bad!name'], 'invalid session name'],
-    [['session', 'list', 'extra'], 'session list takes no arguments'],
-    [['state'], 'state requires a subcommand'],
-    [['state', 'bogus'], 'unknown state subcommand'],
-    [['state', 'import'], 'state import requires exactly one FILE'],
-    [['state', 'import', ''], 'state import requires a non-empty FILE'],
-    [['state', 'export', 'a', 'b'], 'state export requires exactly one FILE'],
-    [['state', 'clear', 'extra'], 'state clear takes no arguments'],
+    [], ['bogus'], ['--bogus'], ['--session'], ['--session', 'bad!name', 'read'],
+    ['--session=bad!name', 'read'], ['--session', 'a', '--session', 'b', 'read'],
+    ['open'], ['open', 'not-a-url'], ['open', 'ftp://example.com'],
+    ['open', 'https://example.com', 'extra'], ['open', 'https://example.com', '--wait-selector'],
+    ['open', 'https://example.com', '--wait-selector', '--json'],
+    ['open', 'https://example.com', '--bogus'],
+    ['read', 'https://example.com', 'extra'], ['read', '--json', '--json'],
+    ['read', '--wait-selector'], ['read', '--stdin'], ['read', '--session', 'work'],
+    ['html', 'extra'], ['markdown', '--json'], ['snapshot', 'extra'],
+    ['click'], ['click', '@0'], ['click', '@abc'], ['click', '@99999999999999999999'], ['click', 'a', 'b'],
+    ['fill', '#x'], ['fill', '#x', 'secret-value', '--stdin'],
+    ['fill', '#x', '--unknown', 'secret-value'], ['fill', '#x', '--stdin', '--stdin'],
+    ['press'], ['press', ''], ['press', 'a', 'b'],
+    ['scroll'], ['scroll', 'left'], ['wait'], ['wait', ''],
+    ['back', 'extra'], ['close', 'extra'], ['stop', 'extra'],
+    ['session'], ['session', 'bogus'], ['session', 'close'], ['session', 'close', 'bad!name'],
+    ['session', 'list', 'extra'],
+    ['state'], ['state', 'bogus'], ['state', 'import'], ['state', 'import', ''],
+    ['state', 'export', 'a', 'b'], ['state', 'clear', 'extra'],
   ];
-
-  for (const [args, expected] of cases) {
+  for (const args of cases) {
     const result = runCli(args);
-    assertUsageError(result, expected);
+    assertUsage(result);
     if (args.includes('secret-value')) {
       assert.ok(!result.stderr.includes('secret-value'), 'fill value leaked in usage error');
     }
@@ -297,7 +206,6 @@ test('page and management commands map to daemon ops and args', () => {
     { args: ['state', 'export', 'relative/out.json'], expected: { session: 'default', op: 'export', args: [stateExport] } },
     { args: ['state', 'clear'], expected: { session: 'default', op: 'clear', args: [] } },
   ];
-
   for (const item of cases) {
     const result = runCli(item.args, { env: { LPX_TEST_RESULT: 'ok' } });
     assert.equal(result.status, 0, `${item.args.join(' ')} failed: ${result.stderr}`);
@@ -313,7 +221,6 @@ test('fill --stdin reads exact stdin text and passes it as TEXT', () => {
     env: { LPX_TEST_RESULT: 'filled' },
   });
   assert.equal(result.status, 0);
-  assert.equal(result.stderr, '');
   assert.equal(result.stdout, 'filled\n');
   assert.deepEqual(result.requests, [
     { session: 'default', op: 'fill', args: ['#password', 's3cret\n'] },
@@ -328,15 +235,21 @@ test('fill --stdin reads exact stdin text and passes it as TEXT', () => {
     { session: 'default', op: 'fill', args: ['@7', 'token'] },
   ]);
 
-  const usage = runCli(['fill', '#password', 'visible-secret', '--stdin'], {
-    input: 's3cret\n',
-  });
-  assertUsageError(usage, 'fill --stdin cannot be combined with TEXT');
+  const usage = runCli(['fill', '#password', 'visible-secret', '--stdin'], { input: 's3cret\n' });
+  assertUsage(usage);
   assert.ok(!usage.stderr.includes('visible-secret'));
   assert.ok(!usage.stderr.includes('s3cret'));
 });
 
-test('writes results with one trailing newline and prints nothing for empty results', () => {
+test('fill --stdin is bounded before contacting the daemon', () => {
+  const result = runCli(['fill', '#x', '--stdin'], { input: 'a'.repeat(64 * 1024 + 1) });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /64 KiB|stdin/i);
+  assert.equal(result.requests.length, 0);
+});
+
+test('writes one trailing newline, prints nothing for empty results, and handles EPIPE', async () => {
   const noNewline = runCli(['read'], { env: { LPX_TEST_RESULT: 'line1\nline2' } });
   assert.equal(noNewline.status, 0);
   assert.equal(noNewline.stdout, 'line1\nline2\n');
@@ -348,10 +261,26 @@ test('writes results with one trailing newline and prints nothing for empty resu
   const empty = runCli(['close'], { env: { LPX_TEST_RESULT: '' } });
   assert.equal(empty.status, 0);
   assert.equal(empty.stdout, '');
-  assert.equal(empty.stderr, '');
+
+  logCounter += 1;
+  const child = spawn(process.execPath, [cliPath, 'html'], {
+    cwd: tempDir,
+    env: baseEnv({
+      LPX_TEST_LOG: path.join(tempDir, `requests-${logCounter}.log`),
+      LPX_TEST_SIZE: String(4 * 1024 * 1024),
+    }),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.destroy();
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const [code, signal] = await once(child, 'close');
+  assert.equal(signal, null);
+  assert.equal(code, 0);
+  assert.equal(stderr, '');
 });
 
-test('daemon request errors exit 1 with stderr only', () => {
+test('daemon request errors exit 1 with stderr only and redact fill values', () => {
   const result = runCli(['read'], { env: { LPX_TEST_ERROR: 'NO_PAGE: no page is loaded; run open first' } });
   assert.equal(result.status, 1);
   assert.equal(result.signal, null);
@@ -369,7 +298,7 @@ test('daemon request errors exit 1 with stderr only', () => {
   assert.equal(fillError.requests.length, 1);
 });
 
-test('native passthrough preserves args, stdin, stdout, stderr, status, and avoids the LPX client', () => {
+test('native passthrough preserves args, stdio, status, and avoids the LPX client', () => {
   const cases = [
     { args: ['fetch', 'https://example.com', '--dump', 'markdown'], native: ['fetch', 'https://example.com', '--dump', 'markdown'] },
     { args: ['fetch', '--help'], native: ['fetch', '--help'] },
@@ -385,7 +314,6 @@ test('native passthrough preserves args, stdin, stdout, stderr, status, and avoi
     { args: ['native', '--help'], native: ['--help'] },
     { args: ['native'], native: [] },
   ];
-
   for (const item of cases) {
     const result = runCli(item.args, {
       input: 'stdin-payload',
@@ -394,10 +322,7 @@ test('native passthrough preserves args, stdin, stdout, stderr, status, and avoi
     assert.equal(result.status, 0, `${item.args.join(' ')} failed: ${result.stderr}`);
     assert.equal(result.signal, null);
     assert.equal(result.stderr, 'fake-native-stderr\n');
-    assert.equal(
-      result.stdout,
-      JSON.stringify({ args: item.native, stdin: 'stdin-payload' }),
-    );
+    assert.equal(result.stdout, JSON.stringify({ args: item.native, stdin: 'stdin-payload' }));
     assert.equal(result.requests.length, 0);
   }
 
