@@ -12,6 +12,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -31,25 +32,46 @@ import path from 'node:path';
 export class Runtime {
   constructor(dir) {
     this.dir = dir;
+    this.live = false;
+  }
+  get active() {
+    return this.live;
   }
   async call(tool, args) {
+    this.live = true;
     return 'called:' + tool;
   }
   async close() {
     const name = path.basename(this.dir);
     appendFileSync(process.env.STUB_LOG, 'close:' + name + '\\n');
+    this.live = false;
     if (process.env.FAIL_CLOSE_SESSION === name) {
       throw new Error('cookie save failed for ' + name);
     }
   }
   async importState(filePath) {
+    this.live = false;
     appendFileSync(process.env.STUB_LOG, 'import:' + path.basename(this.dir) + ':' + filePath + '\\n');
   }
   async exportState(filePath) {
+    if (filePath.endsWith('preclose.sock')) {
+      throw new Error('Export destination must be a regular file');
+    }
     appendFileSync(process.env.STUB_LOG, 'export:' + path.basename(this.dir) + ':' + filePath + '\\n');
+    this.live = false;
+    if (filePath.endsWith('postclose.sock')) {
+      throw new Error('disk full');
+    }
   }
   async clear() {
+    this.live = false;
     appendFileSync(process.env.STUB_LOG, 'clear:' + path.basename(this.dir) + '\\n');
+  }
+  async html() {
+    if (!this.live) {
+      throw new Error('NO_PAGE: no page is loaded');
+    }
+    return '<html>ok</html>';
   }
 }
 `;
@@ -58,6 +80,13 @@ const STUB_PAGE = `
 import { appendFileSync } from 'node:fs';
 
 export async function runPage(runtime, op, args) {
+  if (op === 'open') {
+    await runtime.call('open', {});
+    return 'opened';
+  }
+  if (op === 'html') {
+    return runtime.html();
+  }
   if (op === 'echo') {
     return args[0] ?? '';
   }
@@ -322,6 +351,62 @@ test('state operations do not leave unused or closed sessions active', async () 
   }
 });
 
+test('export pre-close failure keeps live runtime attached and rejects internal targets', async () => {
+  const daemon = await startStubDaemon({ idleMs: 60000 });
+  try {
+    await withHome(daemon.home, async () => {
+      assert.equal(await request('a', 'open', ['http://example.test']), 'opened');
+      assert.equal(await request('observer', 'sessions', []), 'a');
+
+      const assertStillLive = async () => {
+        assert.equal(await request('observer', 'sessions', []), 'a');
+        assert.equal(await request('a', 'html', []), '<html>ok</html>');
+      };
+
+      await assert.rejects(
+        request('a', 'export', [path.join(daemon.home, 'daemon.sock')]),
+        /Export destination must be a regular file/,
+      );
+      await assertStillLive();
+
+      await assert.rejects(
+        request('a', 'export', [path.join(daemon.home, 'daemon.lock')]),
+        /Export destination cannot be an internal LPX file/,
+      );
+      await assertStillLive();
+
+      await assert.rejects(
+        request('a', 'export', [path.join(daemon.home, 'sessions', 'a', 'cookies.json')]),
+        /Export destination cannot be an internal LPX file/,
+      );
+      await assertStillLive();
+
+      const internalLink = path.join(daemon.root, 'lock-link');
+      await symlink(path.join(daemon.home, 'daemon.lock'), internalLink);
+      await assert.rejects(
+        request('a', 'export', [internalLink]),
+        /Export destination must be a regular file/,
+      );
+      await assertStillLive();
+
+      await assert.rejects(
+        request('a', 'export', [path.join(daemon.root, 'preclose.sock')]),
+        /Export destination must be a regular file/,
+      );
+      await assertStillLive();
+
+      await assert.rejects(
+        request('a', 'export', [path.join(daemon.root, 'postclose.sock')]),
+        /disk full/,
+      );
+      assert.equal(await request('observer', 'sessions', []), '');
+      await assert.rejects(request('a', 'html', []), /NO_PAGE|no page is loaded/);
+    });
+  } finally {
+    await daemon.cleanup();
+  }
+});
+
 test('idle timeout closes idle sessions and exits daemon', async () => {
   const daemon = await startStubDaemon({ idleMs: 1000 });
   try {
@@ -449,6 +534,50 @@ test('insecure or unsafe LPX_HOME is rejected before connecting', async () => {
   }
 });
 
+test('real request keeps live page after rejected export', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'lpx-real-'));
+  const server = createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end('<html><body><h1>real-page-ok</h1></body></html>');
+  });
+  let pid;
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address !== null && typeof address === 'object');
+    const url = `http://127.0.0.1:${address.port}/`;
+    await withHome(home, async () => {
+      await request('a', 'open', [url]);
+      assert.equal(await request('observer', 'sessions', []), 'a');
+      const lock = JSON.parse(await readFile(path.join(home, 'daemon.lock'), 'utf8'));
+      pid = lock.pid;
+
+      await assert.rejects(
+        request('a', 'export', [path.join(home, 'daemon.sock')]),
+        /Export destination must be a regular file/,
+      );
+      assert.equal(await request('observer', 'sessions', []), 'a');
+      assert.match(await request('a', 'html', []), /real-page-ok/);
+
+      assert.equal(await request('observer', 'stop', []), '');
+      await waitForPidGone(pid, 5000);
+    });
+  } finally {
+    if (typeof pid === 'number' && isAlive(pid)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Best-effort test cleanup.
+      }
+      await waitForPidGone(pid, 2000).catch(() => {});
+    }
+    if (server.listening) {
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('SIGTERM gracefully closes sessions and cleans up', async () => {
   const daemon = await startStubDaemon({ idleMs: 60000 });
   try {
@@ -495,6 +624,10 @@ test('concurrent client requests share one daemon startup', async () => {
       assert.equal(await request('observer', 'sessions', []), '');
       assert.equal(await request('observer', 'stop', []), '');
       await waitForPidGone(pid, 5000);
+      assert.equal(await pathExists(socketPath), false);
+      assert.equal(await pathExists(lockPath), false);
+      assert.equal(await pathExists(path.join(home, 'daemon.start.lock')), false);
+      await sleep(100);
       assert.equal(await pathExists(socketPath), false);
       assert.equal(await pathExists(lockPath), false);
     });

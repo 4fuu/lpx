@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { Stats } from 'node:fs';
-import { lstat, mkdir } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, realpath, stat, unlink } from 'node:fs/promises';
 import { createConnection, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,9 @@ export const MAX_REQUEST_BYTES = 64 * 1024;
 export const SESSION_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
 
 const SOCKET_FILENAME = 'daemon.sock';
-const MAX_SOCKET_PATH_BYTES = 107;
+const LOCK_FILENAME = 'daemon.lock';
+const SPAWN_LOCK_FILENAME = 'daemon.start.lock';
+const MAX_SOCKET_PATH_BYTES = process.platform === 'darwin' ? 103 : 107;
 const START_TIMEOUT_MS = 15_000;
 const SOCKET_CONNECT_TIMEOUT_MS = 300;
 const LOCK_RETRY_MS = 25;
@@ -37,6 +39,14 @@ export function daemonSocketPath(home: string): string {
     throw new Error('Unix socket path is too long');
   }
   return socketPath;
+}
+
+export function daemonLockPath(home: string): string {
+  return path.join(home, LOCK_FILENAME);
+}
+
+export function daemonSpawnLockPath(home: string): string {
+  return path.join(home, SPAWN_LOCK_FILENAME);
 }
 
 export function validateSessionName(name: unknown): string {
@@ -123,6 +133,109 @@ export async function ensurePrivateDir(dir: string, label: string): Promise<void
     if (info === null) throw new Error(`${label} could not be created`);
   }
   validatePrivateDirectory(info, label);
+}
+
+export async function safeUnlink(filePath: string): Promise<void> {
+  try {
+    await unlink(filePath);
+  } catch (error) {
+    if (errnoCode(error) !== 'ENOENT') throw error;
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return errnoCode(error) === 'EPERM';
+  }
+}
+
+export async function tryAcquireLockFile(lockPath: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(lockPath, 'wx', 0o600);
+  } catch (error) {
+    if (errnoCode(error) === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await safeUnlink(lockPath);
+    throw error;
+  }
+  await handle.close().catch(() => {});
+  return true;
+}
+
+export async function releaseLockFile(lockPath: string): Promise<void> {
+  await safeUnlink(lockPath);
+}
+
+export async function breakStaleLockFile(lockPath: string): Promise<void> {
+  let raw: string;
+  try {
+    raw = await readFile(lockPath, 'utf8');
+  } catch {
+    return;
+  }
+  let pid: number | undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const candidate = (parsed as Record<string, unknown>)['pid'];
+      if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) pid = candidate;
+    }
+  } catch {
+    pid = undefined;
+  }
+  if (pid !== undefined && isProcessAlive(pid)) return;
+  if (pid === undefined) {
+    const info = await stat(lockPath).catch(() => undefined);
+    if (info !== undefined && Date.now() - info.mtimeMs < 1_000) return;
+  }
+  await safeUnlink(lockPath);
+}
+
+function isInternalHomePath(home: string, target: string): boolean {
+  const relative = path.relative(home, target);
+  if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    return false;
+  }
+  const first = relative.split(path.sep)[0];
+  return (
+    first === 'sessions' ||
+    first === SOCKET_FILENAME ||
+    first === LOCK_FILENAME ||
+    first === SPAWN_LOCK_FILENAME
+  );
+}
+
+export async function assertSafeExportTarget(home: string, filePath: string): Promise<void> {
+  const resolved = path.resolve(filePath);
+  const info = await lstatIfExists(resolved);
+  if (info !== null && !info.isFile()) throw new Error('Export destination must be a regular file');
+  const resolvedHome = path.resolve(home);
+  if (isInternalHomePath(resolvedHome, resolved)) {
+    throw new Error('Export destination cannot be an internal LPX file');
+  }
+  const parent = path.dirname(resolved);
+  let realParent: string | undefined;
+  try {
+    realParent = await realpath(parent);
+  } catch (error) {
+    if (errnoCode(error) !== 'ENOENT') throw error;
+  }
+  if (realParent !== undefined) {
+    const realHome = await realpath(resolvedHome);
+    if (isInternalHomePath(realHome, path.join(realParent, path.basename(resolved)))) {
+      throw new Error('Export destination cannot be an internal LPX file');
+    }
+  }
 }
 
 export function connectUnixSocket(socketPath: string, timeoutMs: number): Promise<Socket | null> {
@@ -229,12 +342,14 @@ export async function request(session: string, op: string, args: string[]): Prom
   const sessionName = validateSessionName(session);
   const operation = validateOp(op);
   const operationArgs = validateArgs(args);
-  if (operation === 'import' || operation === 'export') requireAbsolutePath(operation, operationArgs);
+  const exportPath = operation === 'export' ? requireAbsolutePath(operation, operationArgs) : undefined;
+  if (operation === 'import') requireAbsolutePath(operation, operationArgs);
   const frame = encodeFrame({ v: 1, session: sessionName, op: operation, args: operationArgs });
   if (frame.length - 4 > MAX_REQUEST_BYTES) throw new Error('request too large');
   const home = resolveLpxHome();
   const socketPath = daemonSocketPath(home);
   await ensurePrivateDir(home, 'LPX_HOME');
+  if (exportPath !== undefined) await assertSafeExportTarget(home, exportPath);
   const socket = await connectOrStart(home, socketPath);
   let responseText: string;
   try {
@@ -268,14 +383,29 @@ function isWireResponse(value: unknown): value is WireResponse {
 }
 
 async function connectOrStart(home: string, socketPath: string): Promise<Socket> {
-  const existing = await connectUnixSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
-  if (existing !== null) return existing;
-  spawnDaemon(home);
+  const lockPath = daemonSpawnLockPath(home);
   const deadline = Date.now() + START_TIMEOUT_MS;
   while (true) {
     const socket = await connectUnixSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
     if (socket !== null) return socket;
     if (Date.now() >= deadline) throw new Error('timed out starting daemon');
+    if (await tryAcquireLockFile(lockPath)) {
+      try {
+        const raced = await connectUnixSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
+        if (raced !== null) return raced;
+        spawnDaemon(home);
+        const readyDeadline = Date.now() + START_TIMEOUT_MS;
+        while (true) {
+          const ready = await connectUnixSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
+          if (ready !== null) return ready;
+          if (Date.now() >= readyDeadline) throw new Error('timed out starting daemon');
+          await delay(LOCK_RETRY_MS);
+        }
+      } finally {
+        await releaseLockFile(lockPath);
+      }
+    }
+    await breakStaleLockFile(lockPath);
     await delay(LOCK_RETRY_MS);
   }
 }

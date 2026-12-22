@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { chmod, open, readFile, stat, unlink } from 'node:fs/promises';
+import { chmod } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,24 +8,28 @@ import { Runtime } from './runtime.js';
 import {
   FrameTooLargeError,
   MAX_REQUEST_BYTES,
+  assertSafeExportTarget,
+  breakStaleLockFile,
   connectUnixSocket,
+  daemonLockPath,
   daemonSocketPath,
   delay,
   encodeFrame,
   ensurePrivateDir,
   errorMessage,
-  errnoCode,
   readFrame,
   redactFillInputs,
+  releaseLockFile,
   requireAbsolutePath,
   resolveLpxHome,
+  safeUnlink,
+  tryAcquireLockFile,
   validateArgs,
   validateOp,
   validateSessionName,
   writeFrame,
 } from './client.js';
 
-const LOCK_FILENAME = 'daemon.lock';
 const IDLE_TIMEOUT_MS = resolveIdleTimeoutMs(process.env);
 const START_TIMEOUT_MS = 15_000;
 const LOCK_RETRY_MS = 25;
@@ -55,49 +59,6 @@ function resolveIdleTimeoutMs(env: NodeJS.ProcessEnv): number {
   const raw = env['LPX_IDLE_MS'];
   const value = raw !== undefined && raw.length > 0 ? Number(raw) : NaN;
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 15 * 60 * 1000;
-}
-
-async function safeUnlink(filePath: string): Promise<void> {
-  try {
-    await unlink(filePath);
-  } catch (error) {
-    if (errnoCode(error) !== 'ENOENT') throw error;
-  }
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return errnoCode(error) === 'EPERM';
-  }
-}
-
-async function breakStaleLock(lockPath: string): Promise<void> {
-  let raw: string;
-  try {
-    raw = await readFile(lockPath, 'utf8');
-  } catch {
-    return;
-  }
-  let pid: number | undefined;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      const candidate = (parsed as Record<string, unknown>)['pid'];
-      if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) pid = candidate;
-    }
-  } catch {
-    pid = undefined;
-  }
-  if (pid !== undefined && isProcessAlive(pid)) return;
-  if (pid === undefined) {
-    const info = await stat(lockPath).catch(() => undefined);
-    if (info !== undefined && Date.now() - info.mtimeMs < 1_000) return;
-  }
-  await safeUnlink(lockPath);
 }
 
 function parseRequest(payload: string): ParsedRequest {
@@ -145,6 +106,7 @@ class Daemon {
   private sessions = new Map<string, SessionState>();
   private sockets = new Set<Socket>();
   private stopping = false;
+  private cleaned = false;
   private shutdownPromise: Promise<void> | undefined;
   private busy = 0;
   private drainWaiters: Array<() => void> = [];
@@ -153,7 +115,7 @@ class Daemon {
   constructor(home: string) {
     this.home = home;
     this.socketPath = daemonSocketPath(home);
-    this.lockPath = path.join(home, LOCK_FILENAME);
+    this.lockPath = daemonLockPath(home);
   }
 
   async start(): Promise<boolean> {
@@ -180,7 +142,7 @@ class Daemon {
           throw error;
         }
       }
-      await breakStaleLock(this.lockPath);
+      await breakStaleLockFile(this.lockPath);
       if (Date.now() >= deadline) throw new Error('timed out starting daemon');
       await delay(LOCK_RETRY_MS);
     }
@@ -202,28 +164,14 @@ class Daemon {
   }
 
   private async tryAcquireLock(): Promise<boolean> {
-    let handle: Awaited<ReturnType<typeof open>>;
-    try {
-      handle = await open(this.lockPath, 'wx', 0o600);
-    } catch (error) {
-      if (errnoCode(error) === 'EEXIST') return false;
-      throw error;
-    }
-    try {
-      await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
-    } catch (error) {
-      await handle.close().catch(() => {});
-      await safeUnlink(this.lockPath);
-      throw error;
-    }
-    await handle.close().catch(() => {});
+    if (!(await tryAcquireLockFile(this.lockPath))) return false;
     this.lockHeld = true;
     return true;
   }
 
   private async releaseLock(): Promise<void> {
     if (!this.lockHeld) return;
-    await safeUnlink(this.lockPath);
+    await releaseLockFile(this.lockPath);
     this.lockHeld = false;
   }
 
@@ -319,7 +267,10 @@ class Daemon {
       }
       case 'export': {
         const filePath = requireAbsolutePath('export', request.args);
-        return this.runStateTask(request.session, (runtime) => runtime.exportState(filePath));
+        return this.runStateTask(request.session, async (runtime) => {
+          await assertSafeExportTarget(this.home, filePath);
+          await runtime.exportState(filePath);
+        });
       }
       case 'clear':
         return this.runStateTask(request.session, (runtime) => runtime.clear());
@@ -357,9 +308,15 @@ class Daemon {
       const runtime = await this.getRuntime(state);
       try {
         await operation(runtime);
-      } finally {
-        this.deactivate(state);
+      } catch (error) {
+        if (runtime.active) {
+          state.active = true;
+        } else {
+          this.deactivate(state);
+        }
+        throw error;
       }
+      this.deactivate(state);
       return '';
     });
   }
@@ -560,6 +517,7 @@ class Daemon {
   }
 
   private async cleanup(): Promise<void> {
+    if (this.cleaned) return;
     this.clearDaemonIdleTimer();
     for (const state of this.sessions.values()) {
       if (state.idleTimer !== undefined) clearTimeout(state.idleTimer);
@@ -567,6 +525,7 @@ class Daemon {
     this.sessions.clear();
     await safeUnlink(this.socketPath);
     await this.releaseLock();
+    this.cleaned = true;
   }
 
   private async performShutdown(stopSocket?: Socket): Promise<void> {
@@ -596,7 +555,9 @@ class Daemon {
       this.destroySockets();
       await waitWithTimeout(closePromise, SHUTDOWN_SOCKET_FINAL_WAIT_MS);
     } finally {
-      await this.cleanup().catch(() => {});
+      if (!this.cleaned) {
+        await this.cleanup().catch(() => {});
+      }
       process.exit(failure !== undefined ? 1 : 0);
     }
   }
