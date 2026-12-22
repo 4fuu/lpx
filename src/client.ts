@@ -266,6 +266,44 @@ export function connectUnixSocket(socketPath: string, timeoutMs: number): Promis
   });
 }
 
+export function connectExistingDaemonSocket(socketPath: string, timeoutMs: number): Promise<Socket | null> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ path: socketPath });
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      socket.removeListener('connect', onConnect);
+      socket.removeListener('error', onError);
+    };
+    const onConnect = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(socket);
+    };
+    const onError = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      const code = errnoCode(error);
+      if (code === 'ENOENT' || code === 'ECONNREFUSED') resolve(null);
+      else reject(error);
+    };
+    socket.on('error', () => {});
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      reject(new Error('timed out connecting to daemon'));
+    }, timeoutMs);
+    socket.once('connect', onConnect);
+    socket.once('error', onError);
+  });
+}
+
 export function writeFrame(socket: Socket, frame: Buffer, end = false): Promise<void> {
   return new Promise((resolve, reject) => {
     if (socket.destroyed) return resolve();
@@ -355,13 +393,8 @@ export async function request(session: string, op: string, args: string[]): Prom
   let socket: Socket;
   if (operation === 'stop') {
     await validatePrivateDirIfExists(home, 'LPX_HOME');
-    let socketPath: string;
-    try {
-      socketPath = daemonSocketPath(home);
-    } catch {
-      return '';
-    }
-    const existing = await connectUnixSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
+    const socketPath = daemonSocketPath(home);
+    const existing = await connectExistingDaemonSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
     if (existing === null) return '';
     socket = existing;
   } else {
