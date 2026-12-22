@@ -9,6 +9,7 @@ import { findBinary } from '@lightpanda/browser';
 
 const COOKIE_FILE = 'cookies.json';
 const MAX_STATE_BYTES = 1024 * 1024;
+const MAX_STDIN_BYTES = 64 * 1024;
 const MAX_MCP_LINE_CHARS = 16 * 1024 * 1024;
 const PROTOCOL_VERSION = '2024-11-05';
 const INIT_TIMEOUT_MS = 10_000;
@@ -61,6 +62,27 @@ function isErrno(error: unknown, code: string): boolean {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function requestLine(id: number, method: string, params: Record<string, unknown>): string {
+  return `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
+}
+
+function assertStdinLimit(line: string): void {
+  if (Buffer.byteLength(line, 'utf8') > MAX_STDIN_BYTES) {
+    throw new Error('Lightpanda request exceeds the 64 KiB stdin limit');
+  }
+}
+
+async function assertRegularExportDestination(file: string): Promise<void> {
+  let info;
+  try {
+    info = await fsp.lstat(file);
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) return;
+    throw error;
+  }
+  if (!info.isFile()) throw new Error('Export destination must be a regular file');
 }
 
 function validateCookieState(value: unknown): Cookie[] {
@@ -153,11 +175,11 @@ async function atomicWriteFile(file: string, data: string, mode = 0o600): Promis
   try {
     handle = await fsp.open(temp, 'wx', mode);
     await handle.writeFile(data, 'utf8');
+    await handle.chmod(mode);
     await handle.sync();
     await handle.close();
     handle = undefined;
     await fsp.rename(temp, file);
-    await fsp.chmod(file, mode);
     await syncDirectory(dir);
   } catch (error) {
     await handle?.close().catch(() => undefined);
@@ -219,7 +241,8 @@ export class Runtime {
    * Invoke one MCP tool. The browser process and page start lazily.
    *
    * Tool failures, transport failures, timeouts, and process death reject this
-   * call. A failed call is never replayed automatically.
+   * call. A failed call is never replayed automatically. Requests whose
+   * serialized UTF-8 JSON-RPC line exceeds 64 KiB reject before writing.
    */
   call(tool: string, args: object = {}): Promise<string> {
     if (typeof tool !== 'string' || tool.length === 0) {
@@ -227,6 +250,11 @@ export class Runtime {
     }
     if (!isRecord(args)) {
       return Promise.reject(new Error('Tool arguments must be an object'));
+    }
+    try {
+      assertStdinLimit(requestLine(1, 'tools/call', { name: tool, arguments: args }));
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)));
     }
     return this.runExclusive(async () => {
       const child = await this.ensureChild();
@@ -258,13 +286,15 @@ export class Runtime {
 
   /**
    * Close any live browser process, ending its current page, then export the
-   * flushed cookie state to `file`.
+   * flushed cookie state to `file`. A missing destination or regular file is
+   * accepted; symlinks and special files are refused before closing.
    */
   exportState(file: string): Promise<void> {
     if (typeof file !== 'string' || file.length === 0) {
       return Promise.reject(new Error('Export path must be a non-empty string'));
     }
     return this.runExclusive(async () => {
+      await assertRegularExportDestination(file);
       await this.closeLocked();
       const cookies = (await this.readInternalCookies()) ?? [];
       await atomicWriteFile(file, JSON.stringify(cookies), 0o600);
@@ -440,6 +470,13 @@ export class Runtime {
     }
 
     const id = ++child.nextId;
+    let line: string;
+    try {
+      line = requestLine(id, method, params);
+      assertStdinLimit(line);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)));
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         const pending = child.pending.get(id);
@@ -451,7 +488,6 @@ export class Runtime {
       }, timeoutMs);
 
       child.pending.set(id, { resolve, reject, timer, method });
-      const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
       child.proc.stdin.write(line, (error) => {
         if (!error) return;
         const pending = child.pending.get(id);
@@ -467,7 +503,14 @@ export class Runtime {
 
   private notify(child: ChildState, method: string): void {
     if (child.exited || child.aborted) return;
-    child.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method })}\n`, (error) => {
+    const line = `${JSON.stringify({ jsonrpc: '2.0', method })}\n`;
+    try {
+      assertStdinLimit(line);
+    } catch (error) {
+      this.abortChild(child, error instanceof Error ? error : new Error(errorMessage(error)));
+      return;
+    }
+    child.proc.stdin.write(line, (error) => {
       if (error) this.abortChild(child, new Error('Failed to write to Lightpanda process'));
     });
   }

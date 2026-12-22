@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -87,7 +88,7 @@ async function startFixture() {
 
     if (url.pathname === '/state') {
       response.writeHead(200, { ...noStore, 'Content-Type': 'text/html; charset=utf-8' });
-      response.end('<!doctype html><title>runtime-state</title><main>state</main>');
+      response.end('<!doctype html><title>runtime-state</title><main><input id="name"></main>');
       return;
     }
 
@@ -185,6 +186,77 @@ test('isolates runtimes, keeps JS state across calls, and reopens after close', 
       }
       await assertPrivateDirectory(dirA);
       await assertPrivateDirectory(dirB);
+    });
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('rejects oversized UTF-8 tool requests without killing the live page', async () => {
+  const fixture = await startFixture();
+  try {
+    await withTempRoot(async (root) => {
+      const runtime = new Runtime(path.join(root, 'session'));
+      try {
+        await runtime.call('goto', { url: `${fixture.base}/state` });
+        await runtime.call('evaluate', { script: `window.__keep = 42; 'ok'` });
+        const started = Date.now();
+        await assert.rejects(
+          () => runtime.call('fill', { selector: '#name', value: 'a'.repeat(66000) }),
+          /64 KiB/,
+        );
+        await assert.rejects(
+          () => runtime.call('fill', { selector: '#name', value: 'é'.repeat(33000) }),
+          /64 KiB/,
+        );
+        assert.ok(Date.now() - started < 2000, 'oversized requests must reject without waiting for a timeout');
+        const state = JSON.parse(await runtime.call('evaluate', {
+          script: `({ keep: window.__keep, title: document.title })`,
+        }));
+        assert.deepEqual(state, { keep: 42, title: 'runtime-state' });
+      } finally {
+        await runtime.close().catch(() => undefined);
+      }
+    });
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('refuses non-regular export destinations without closing the live page', async () => {
+  const fixture = await startFixture();
+  try {
+    await withTempRoot(async (root) => {
+      const runtime = new Runtime(path.join(root, 'session'));
+      const socketPath = path.join(root, 'export.sock');
+      const linkPath = path.join(root, 'export-link');
+      const targetPath = path.join(root, 'target.json');
+      const socketServer = net.createServer();
+      await new Promise((resolve, reject) => {
+        socketServer.once('error', reject);
+        socketServer.listen(socketPath, resolve);
+      });
+      await writeFile(targetPath, 'keep', { mode: 0o600 });
+      await symlink(targetPath, linkPath);
+      try {
+        await runtime.call('goto', { url: `${fixture.base}/state` });
+        await runtime.call('evaluate', { script: `window.__live = 7; 'ok'` });
+
+        await assert.rejects(() => runtime.exportState(socketPath), /regular file/);
+        assert.equal((await lstat(socketPath)).isSocket(), true);
+        await assert.rejects(() => runtime.exportState(linkPath), /regular file/);
+        assert.equal((await lstat(linkPath)).isSymbolicLink(), true);
+        assert.equal(await readFile(targetPath, 'utf8'), 'keep');
+        await assert.rejects(() => runtime.exportState(root), /regular file/);
+
+        const state = JSON.parse(await runtime.call('evaluate', {
+          script: `({ live: window.__live })`,
+        }));
+        assert.deepEqual(state, { live: 7 });
+      } finally {
+        await runtime.close().catch(() => undefined);
+        await new Promise((resolve) => socketServer.close(resolve));
+      }
     });
   } finally {
     await fixture.close();
