@@ -1,34 +1,43 @@
 import { realpathSync } from 'node:fs';
-import { chmod, mkdir, open, readFile, stat, unlink } from 'node:fs/promises';
-import { createConnection, createServer, type Server, type Socket } from 'node:net';
-import { homedir } from 'node:os';
+import { chmod, open, readFile, stat, unlink } from 'node:fs/promises';
+import { createServer, type Server, type Socket } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runPage } from './page.js';
+import { Runtime } from './runtime.js';
+import {
+  FrameTooLargeError,
+  MAX_REQUEST_BYTES,
+  connectUnixSocket,
+  daemonSocketPath,
+  delay,
+  encodeFrame,
+  ensurePrivateDir,
+  errorMessage,
+  errnoCode,
+  readFrame,
+  redactFillInputs,
+  requireAbsolutePath,
+  resolveLpxHome,
+  validateArgs,
+  validateOp,
+  validateSessionName,
+  writeFrame,
+} from './client.js';
 
-export const MAX_REQUEST_BYTES = 64 * 1024;
-export const SESSION_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
-
-const SOCKET_FILENAME = 'daemon.sock';
 const LOCK_FILENAME = 'daemon.lock';
-const DEFAULT_IDLE_MS = 15 * 60 * 1000;
+const IDLE_TIMEOUT_MS = resolveIdleTimeoutMs(process.env);
 const START_TIMEOUT_MS = 15_000;
 const LOCK_RETRY_MS = 25;
 const SOCKET_CONNECT_TIMEOUT_MS = 250;
 const SHUTDOWN_SOCKET_WAIT_MS = 1_000;
 const SHUTDOWN_SOCKET_FINAL_WAIT_MS = 200;
 
-interface RuntimeLike {
-  call(tool: string, args?: object): Promise<string>;
-  close(): Promise<void>;
-  importState(filePath: string): Promise<void>;
-  exportState(filePath: string): Promise<void>;
-  clear(): Promise<void>;
-}
-
 interface SessionState {
   name: string;
   dir: string;
-  runtime: RuntimeLike | undefined;
+  runtime: Runtime | undefined;
+  active: boolean;
   tail: Promise<void>;
   pending: number;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -40,154 +49,24 @@ interface ParsedRequest {
   args: string[];
 }
 
-type WireResponse =
-  | { ok: true; result: string }
-  | { ok: false; error: string };
+type WireResponse = { ok: true; result: string } | { ok: false; error: string };
 
-export function resolveLpxHome(env: NodeJS.ProcessEnv = process.env): string {
-  const configured = env['LPX_HOME'];
-  if (configured !== undefined && configured.length > 0) {
-    return path.resolve(configured);
-  }
-  return path.join(homedir(), '.lpx');
-}
-
-export function daemonSocketPath(home: string): string {
-  return path.join(home, SOCKET_FILENAME);
-}
-
-export function validateSessionName(name: unknown): string {
-  if (typeof name !== 'string' || !SESSION_NAME_PATTERN.test(name)) {
-    throw new Error('invalid session name');
-  }
-  return name;
-}
-
-export function validateOp(op: unknown): string {
-  if (typeof op !== 'string' || op.length === 0) {
-    throw new Error('invalid op');
-  }
-  return op;
-}
-
-export function validateArgs(args: unknown): string[] {
-  if (!Array.isArray(args)) {
-    throw new Error('invalid args');
-  }
-  for (const arg of args) {
-    if (typeof arg !== 'string') {
-      throw new Error('invalid args');
-    }
-  }
-  return args as string[];
-}
-
-export function requireAbsolutePath(op: string, args: string[]): string {
-  const value = args[0];
-  if (typeof value !== 'string' || value.length === 0 || !path.isAbsolute(value)) {
-    throw new Error(`${op} requires an absolute path`);
-  }
-  return value;
-}
-
-export function encodeFrame(payload: unknown): Buffer {
-  const json = JSON.stringify(payload);
-  if (typeof json !== 'string') {
-    throw new Error('invalid payload');
-  }
-  const body = Buffer.from(json, 'utf8');
-  const frame = Buffer.allocUnsafe(4 + body.length);
-  frame.writeUInt32BE(body.length, 0);
-  body.copy(frame, 4);
-  return frame;
-}
-
-export function redactFillInputs(message: string, op: string, args: string[]): string {
-  if (op !== 'fill') {
-    return message;
-  }
-  let result = message;
-  const values = args
-    .filter((value) => value.length > 0)
-    .sort((left, right) => right.length - left.length);
-  for (const value of values) {
-    if (result.includes(value)) {
-      result = result.split(value).join('[redacted]');
-    }
-  }
-  return result;
-}
-
-export function connectUnixSocket(socketPath: string, timeoutMs: number): Promise<Socket | null> {
-  return new Promise((resolve) => {
-    const socket = createConnection({ path: socketPath });
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const finish = (result: Socket | null): void => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      socket.removeListener('connect', onConnect);
-      socket.removeListener('error', onError);
-      if (result === null) {
-        socket.destroy();
-      }
-      resolve(result);
-    };
-    const onConnect = (): void => finish(socket);
-    const onError = (): void => finish(null);
-    socket.on('error', () => {});
-    timer = setTimeout(() => finish(null), timeoutMs);
-    socket.once('connect', onConnect);
-    socket.once('error', onError);
-  });
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message.length > 0 ? error.message : error.name;
-  }
-  if (typeof error === 'string') {
-    return error;
-  }
-  return 'unknown error';
-}
-
-function errnoCode(error: unknown): string | undefined {
-  if (typeof error === 'object' && error !== null && 'code' in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? code : undefined;
-  }
-  return undefined;
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-async function ensurePrivateDir(dir: string): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  await chmod(dir, 0o700).catch(() => {});
+function resolveIdleTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const raw = env['LPX_IDLE_MS'];
+  const value = raw !== undefined && raw.length > 0 ? Number(raw) : NaN;
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 15 * 60 * 1000;
 }
 
 async function safeUnlink(filePath: string): Promise<void> {
   try {
     await unlink(filePath);
   } catch (error) {
-    if (errnoCode(error) !== 'ENOENT') {
-      throw error;
-    }
+    if (errnoCode(error) !== 'ENOENT') throw error;
   }
 }
 
 function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -208,37 +87,18 @@ async function breakStaleLock(lockPath: string): Promise<void> {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
       const candidate = (parsed as Record<string, unknown>)['pid'];
-      if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) {
-        pid = candidate;
-      }
+      if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) pid = candidate;
     }
   } catch {
     pid = undefined;
   }
-  if (pid !== undefined && isProcessAlive(pid)) {
-    return;
-  }
+  if (pid !== undefined && isProcessAlive(pid)) return;
   if (pid === undefined) {
     const info = await stat(lockPath).catch(() => undefined);
-    if (info !== undefined && Date.now() - info.mtimeMs < 1_000) {
-      return;
-    }
+    if (info !== undefined && Date.now() - info.mtimeMs < 1_000) return;
   }
-  await safeUnlink(lockPath).catch(() => {});
+  await safeUnlink(lockPath);
 }
-
-function resolveIdleTimeoutMs(env: NodeJS.ProcessEnv): number {
-  const raw = env['LPX_IDLE_MS'];
-  if (raw !== undefined && raw.length > 0) {
-    const value = Number(raw);
-    if (Number.isFinite(value) && value > 0) {
-      return Math.floor(value);
-    }
-  }
-  return DEFAULT_IDLE_MS;
-}
-
-const IDLE_TIMEOUT_MS = resolveIdleTimeoutMs(process.env);
 
 function parseRequest(payload: string): ParsedRequest {
   let value: unknown;
@@ -247,13 +107,9 @@ function parseRequest(payload: string): ParsedRequest {
   } catch {
     throw new Error('invalid request');
   }
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new Error('invalid request');
-  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('invalid request');
   const record = value as Record<string, unknown>;
-  if (record['v'] !== undefined && record['v'] !== 1) {
-    throw new Error('unsupported protocol version');
-  }
+  if (record['v'] !== undefined && record['v'] !== 1) throw new Error('unsupported protocol version');
   return {
     session: validateSessionName(record['session']),
     op: validateOp(record['op']),
@@ -261,26 +117,22 @@ function parseRequest(payload: string): ParsedRequest {
   };
 }
 
-function waitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      resolve();
-    }, timeoutMs);
-    const finish = (): void => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    void promise.then(finish, finish);
-  });
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(errorMessage(error));
+}
+
+async function waitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 class Daemon {
@@ -294,11 +146,9 @@ class Daemon {
   private sockets = new Set<Socket>();
   private stopping = false;
   private shutdownPromise: Promise<void> | undefined;
-  private activeRequests = 0;
-  private activeOps = 0;
+  private busy = 0;
   private drainWaiters: Array<() => void> = [];
   private daemonIdleTimer: ReturnType<typeof setTimeout> | undefined;
-  private cleaned = false;
 
   constructor(home: string) {
     this.home = home;
@@ -307,13 +157,11 @@ class Daemon {
   }
 
   async start(): Promise<boolean> {
-    await ensurePrivateDir(this.home);
-    await ensurePrivateDir(path.join(this.home, 'sessions'));
+    await ensurePrivateDir(this.home, 'LPX_HOME');
+    await ensurePrivateDir(path.join(this.home, 'sessions'), 'Sessions directory');
     const deadline = Date.now() + START_TIMEOUT_MS;
     while (true) {
-      if (await this.canConnect()) {
-        return false;
-      }
+      if (await this.canConnect()) return false;
       if (await this.tryAcquireLock()) {
         try {
           if (await this.canConnect()) {
@@ -322,26 +170,24 @@ class Daemon {
           }
           await safeUnlink(this.socketPath);
           await this.listen();
-          await chmod(this.socketPath, 0o600).catch(() => {});
+          await chmod(this.socketPath, 0o600);
           this.scheduleDaemonIdle();
           return true;
         } catch (error) {
-          await this.releaseLock();
+          await this.closeServer();
+          await safeUnlink(this.socketPath).catch(() => {});
+          await this.releaseLock().catch(() => {});
           throw error;
         }
       }
       await breakStaleLock(this.lockPath);
-      if (Date.now() >= deadline) {
-        throw new Error('timed out starting daemon');
-      }
+      if (Date.now() >= deadline) throw new Error('timed out starting daemon');
       await delay(LOCK_RETRY_MS);
     }
   }
 
   shutdown(stopSocket?: Socket): Promise<void> {
-    if (this.shutdownPromise !== undefined) {
-      return this.shutdownPromise;
-    }
+    if (this.shutdownPromise !== undefined) return this.shutdownPromise;
     this.stopping = true;
     this.clearDaemonIdleTimer();
     this.shutdownPromise = this.performShutdown(stopSocket);
@@ -350,9 +196,7 @@ class Daemon {
 
   private async canConnect(): Promise<boolean> {
     const socket = await connectUnixSocket(this.socketPath, SOCKET_CONNECT_TIMEOUT_MS);
-    if (socket === null) {
-      return false;
-    }
+    if (socket === null) return false;
     socket.destroy();
     return true;
   }
@@ -362,16 +206,14 @@ class Daemon {
     try {
       handle = await open(this.lockPath, 'wx', 0o600);
     } catch (error) {
-      if (errnoCode(error) === 'EEXIST') {
-        return false;
-      }
+      if (errnoCode(error) === 'EEXIST') return false;
       throw error;
     }
     try {
       await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
     } catch (error) {
       await handle.close().catch(() => {});
-      await safeUnlink(this.lockPath).catch(() => {});
+      await safeUnlink(this.lockPath);
       throw error;
     }
     await handle.close().catch(() => {});
@@ -380,17 +222,13 @@ class Daemon {
   }
 
   private async releaseLock(): Promise<void> {
-    if (!this.lockHeld) {
-      return;
-    }
+    if (!this.lockHeld) return;
+    await safeUnlink(this.lockPath);
     this.lockHeld = false;
-    await safeUnlink(this.lockPath).catch(() => {});
   }
 
   private async listen(): Promise<void> {
-    const server = createServer({ allowHalfOpen: true }, (socket) => {
-      this.handleConnection(socket);
-    });
+    const server = createServer({ allowHalfOpen: true }, (socket) => this.handleConnection(socket));
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error): void => {
         server.removeListener('listening', onListening);
@@ -411,47 +249,21 @@ class Daemon {
   private handleConnection(socket: Socket): void {
     this.sockets.add(socket);
     socket.on('error', () => {});
-    socket.on('close', () => {
-      this.sockets.delete(socket);
-    });
-    let chunks: Buffer[] = [];
-    let total = 0;
-    let expected = -1;
-    let finished = false;
-    const onData = (chunk: Buffer): void => {
-      if (finished) {
+    socket.on('close', () => this.sockets.delete(socket));
+    void (async () => {
+      let payload: string;
+      try {
+        payload = await readFrame(socket, MAX_REQUEST_BYTES);
+      } catch (error) {
+        if (error instanceof FrameTooLargeError) {
+          await this.sendResponse(socket, { ok: false, error: 'request too large' });
+        } else {
+          socket.destroy();
+        }
         return;
       }
-      chunks.push(chunk);
-      total += chunk.length;
-      if (expected < 0 && total >= 4) {
-        const first = chunks[0];
-        const header = first !== undefined && first.length >= 4 ? first : Buffer.concat(chunks, total);
-        expected = header.readUInt32BE(0);
-        if (expected > MAX_REQUEST_BYTES) {
-          finished = true;
-          socket.removeListener('data', onData);
-          void this.sendResponse(socket, { ok: false, error: 'request too large' }).catch(() => {});
-          return;
-        }
-      }
-      if (expected >= 0 && total >= 4 + expected) {
-        finished = true;
-        socket.removeListener('data', onData);
-        const all = Buffer.concat(chunks, total);
-        const payload = all.subarray(4, 4 + expected).toString('utf8');
-        chunks = [];
-        void this.processRequestPayload(socket, payload).catch(() => {});
-      }
-    };
-    socket.on('data', onData);
-    socket.on('end', () => {
-      if (!finished) {
-        finished = true;
-        socket.removeListener('data', onData);
-        socket.destroy();
-      }
-    });
+      await this.processRequestPayload(socket, payload);
+    })().catch(() => {});
   }
 
   private async processRequestPayload(socket: Socket, payload: string): Promise<void> {
@@ -471,7 +283,7 @@ class Daemon {
       await this.sendResponse(socket, { ok: false, error: 'daemon stopping' });
       return;
     }
-    this.activeRequests++;
+    this.busy++;
     try {
       const result = await this.dispatch(request);
       await this.sendResponse(socket, { ok: true, result });
@@ -481,10 +293,8 @@ class Daemon {
         error: redactFillInputs(errorMessage(error), request.op, request.args),
       });
     } finally {
-      this.activeRequests--;
-      if (!this.stopping) {
-        this.touchDaemon();
-      }
+      this.busy--;
+      if (!this.stopping) this.touchDaemon();
       this.notifyDrain();
     }
   }
@@ -505,43 +315,27 @@ class Daemon {
         return this.closeSession(request.session);
       case 'import': {
         const filePath = requireAbsolutePath('import', request.args);
-        return this.runSessionTask(request.session, async (state) => {
-          const runtime = await this.getRuntime(state);
-          await runtime.importState(filePath);
-          return '';
-        });
+        return this.runStateTask(request.session, (runtime) => runtime.importState(filePath));
       }
       case 'export': {
         const filePath = requireAbsolutePath('export', request.args);
-        return this.runSessionTask(request.session, async (state) => {
-          const runtime = await this.getRuntime(state);
-          await runtime.exportState(filePath);
-          return '';
-        });
+        return this.runStateTask(request.session, (runtime) => runtime.exportState(filePath));
       }
       case 'clear':
-        return this.runSessionTask(request.session, async (state) => {
-          const runtime = await this.getRuntime(state);
-          await runtime.clear();
-          return '';
-        });
+        return this.runStateTask(request.session, (runtime) => runtime.clear());
       default:
         return this.runSessionTask(request.session, async (state) => {
           const runtime = await this.getRuntime(state);
-          const pageUrl = new URL('./page.js', import.meta.url).href;
-          const pageModule = await import(pageUrl);
-          if (typeof pageModule.runPage !== 'function') {
-            throw new Error('page module missing runPage export');
-          }
-          const result: unknown = await pageModule.runPage(runtime, request.op, request.args);
-          return typeof result === 'string' ? result : String(result ?? '');
+          const result = await runPage(runtime, request.op, request.args);
+          state.active = true;
+          return result;
         });
     }
   }
 
   private listSessions(): string {
     return [...this.sessions.values()]
-      .filter((state) => state.runtime !== undefined || state.pending > 0)
+      .filter((state) => state.active)
       .map((state) => state.name)
       .sort()
       .join('\n');
@@ -549,41 +343,39 @@ class Daemon {
 
   private closeSession(name: string): Promise<string> {
     const state = this.sessions.get(name);
-    if (state === undefined) {
-      return Promise.resolve('');
-    }
-    return this.enqueueSession(
-      state,
-      async () => {
-        const runtime = state.runtime;
-        state.runtime = undefined;
-        if (state.idleTimer !== undefined) {
-          clearTimeout(state.idleTimer);
-          state.idleTimer = undefined;
-        }
-        if (runtime !== undefined) {
-          await runtime.close();
-        }
-        return '';
-      },
-      { touch: true },
-    );
+    if (state === undefined) return Promise.resolve('');
+    return this.enqueue(state, async () => {
+      const runtime = state.runtime;
+      this.deactivate(state);
+      if (runtime !== undefined) await runtime.close();
+      return '';
+    });
+  }
+
+  private runStateTask(name: string, operation: (runtime: Runtime) => Promise<void>): Promise<string> {
+    return this.runSessionTask(name, async (state) => {
+      const runtime = await this.getRuntime(state);
+      try {
+        await operation(runtime);
+      } finally {
+        this.deactivate(state);
+      }
+      return '';
+    });
   }
 
   private runSessionTask(
     name: string,
     task: (state: SessionState) => Promise<string>,
   ): Promise<string> {
-    if (this.stopping) {
-      return Promise.reject(new Error('daemon stopping'));
-    }
+    if (this.stopping) return Promise.reject(new Error('daemon stopping'));
     let state = this.sessions.get(name);
     if (state === undefined) {
       state = this.createSession(name);
       this.sessions.set(name, state);
     }
     const sessionState = state;
-    return this.enqueueSession(sessionState, () => task(sessionState), { touch: true });
+    return this.enqueue(sessionState, () => task(sessionState));
   }
 
   private createSession(name: string): SessionState {
@@ -591,33 +383,24 @@ class Daemon {
       name,
       dir: path.join(this.home, 'sessions', name),
       runtime: undefined,
+      active: false,
       tail: Promise.resolve(),
       pending: 0,
       idleTimer: undefined,
     };
   }
 
-  private enqueueSession<T>(
-    state: SessionState,
-    task: () => Promise<T>,
-    options: { touch: boolean; allowStopping?: boolean },
-  ): Promise<T> {
-    if (this.stopping && options.allowStopping !== true) {
-      return Promise.reject(new Error('daemon stopping'));
-    }
+  private enqueue<T>(state: SessionState, task: () => Promise<T>, touch = true): Promise<T> {
+    if (this.stopping) return Promise.reject(new Error('daemon stopping'));
     state.pending++;
-    if (options.touch) {
-      this.scheduleSessionIdle(state);
-    }
+    if (touch) this.scheduleSessionIdle(state);
     const run = state.tail.then(async (): Promise<T> => {
-      if (this.stopping && options.allowStopping !== true) {
-        throw new Error('daemon stopping');
-      }
-      this.activeOps++;
+      if (this.stopping) throw new Error('daemon stopping');
+      this.busy++;
       try {
         return await task();
       } finally {
-        this.activeOps--;
+        this.busy--;
         this.notifyDrain();
       }
     });
@@ -627,24 +410,27 @@ class Daemon {
     );
     return run.finally(() => {
       state.pending--;
-      if (options.touch) {
-        this.scheduleSessionIdle(state);
-      }
+      if (touch) this.scheduleSessionIdle(state);
       this.cleanupSessionIfUnused(state);
     });
   }
 
-  private cleanupSessionIfUnused(state: SessionState): void {
-    if (state.pending !== 0 || state.runtime !== undefined) {
-      return;
-    }
+  private deactivate(state: SessionState): void {
+    state.runtime = undefined;
+    state.active = false;
     if (state.idleTimer !== undefined) {
       clearTimeout(state.idleTimer);
       state.idleTimer = undefined;
     }
-    if (this.sessions.get(state.name) === state) {
-      this.sessions.delete(state.name);
+  }
+
+  private cleanupSessionIfUnused(state: SessionState): void {
+    if (state.pending !== 0 || state.runtime !== undefined) return;
+    if (state.idleTimer !== undefined) {
+      clearTimeout(state.idleTimer);
+      state.idleTimer = undefined;
     }
+    if (this.sessions.get(state.name) === state) this.sessions.delete(state.name);
   }
 
   private scheduleSessionIdle(state: SessionState): void {
@@ -652,9 +438,7 @@ class Daemon {
       clearTimeout(state.idleTimer);
       state.idleTimer = undefined;
     }
-    if (this.stopping) {
-      return;
-    }
+    if (this.stopping) return;
     const timer = setTimeout(() => {
       state.idleTimer = undefined;
       void this.onSessionIdle(state);
@@ -664,63 +448,41 @@ class Daemon {
   }
 
   private async onSessionIdle(state: SessionState): Promise<void> {
-    if (this.stopping || this.sessions.get(state.name) !== state) {
-      return;
-    }
+    if (this.stopping || this.sessions.get(state.name) !== state) return;
     if (state.pending > 0) {
       this.scheduleSessionIdle(state);
       return;
     }
     try {
-      await this.enqueueSession(
+      await this.enqueue(
         state,
         async () => {
           const runtime = state.runtime;
-          if (runtime === undefined) {
-            return;
-          }
-          state.runtime = undefined;
-          try {
-            await runtime.close();
-          } catch {
-            // Idle cleanup is best effort.
-          }
+          this.deactivate(state);
+          if (runtime !== undefined) await runtime.close().catch(() => {});
         },
-        { touch: false, allowStopping: true },
+        false,
       );
     } catch {
-      // Session cleanup is best effort.
+      // Idle cleanup is best effort.
     }
   }
 
-  private async getRuntime(state: SessionState): Promise<RuntimeLike> {
-    if (state.runtime !== undefined) {
-      return state.runtime;
-    }
-    await ensurePrivateDir(state.dir);
-    const runtimeUrl = new URL('./runtime.js', import.meta.url).href;
-    const runtimeModule = await import(runtimeUrl);
-    const RuntimeCtor: unknown = runtimeModule.Runtime;
-    if (typeof RuntimeCtor !== 'function') {
-      throw new Error('runtime module missing Runtime export');
-    }
-    const RuntimeConstructor = RuntimeCtor as new (dir: string) => RuntimeLike;
-    const runtime = new RuntimeConstructor(state.dir);
+  private async getRuntime(state: SessionState): Promise<Runtime> {
+    if (state.runtime !== undefined) return state.runtime;
+    await ensurePrivateDir(state.dir, 'Session directory');
+    const runtime = new Runtime(state.dir);
     state.runtime = runtime;
     return runtime;
   }
 
   private scheduleDaemonIdle(): void {
     this.clearDaemonIdleTimer();
-    if (this.stopping) {
-      return;
-    }
+    if (this.stopping) return;
     const timer = setTimeout(() => {
       this.daemonIdleTimer = undefined;
-      if (this.stopping) {
-        return;
-      }
-      if (this.activeRequests > 0 || this.activeOps > 0) {
+      if (this.stopping) return;
+      if (this.busy > 0) {
         this.scheduleDaemonIdle();
         return;
       }
@@ -742,28 +504,20 @@ class Daemon {
   }
 
   private notifyDrain(): void {
-    if (this.activeRequests > 0 || this.activeOps > 0) {
-      return;
-    }
+    if (this.busy > 0) return;
     const waiters = this.drainWaiters;
     this.drainWaiters = [];
-    for (const waiter of waiters) {
-      waiter();
-    }
+    for (const waiter of waiters) waiter();
   }
 
   private async waitForDrain(): Promise<void> {
-    while (this.activeRequests > 0 || this.activeOps > 0) {
-      await new Promise<void>((resolve) => {
-        this.drainWaiters.push(resolve);
-      });
+    while (this.busy > 0) {
+      await new Promise<void>((resolve) => this.drainWaiters.push(resolve));
     }
   }
 
   private closeServer(): Promise<void> {
-    if (this.serverClosePromise !== undefined) {
-      return this.serverClosePromise;
-    }
+    if (this.serverClosePromise !== undefined) return this.serverClosePromise;
     const server = this.server;
     if (server === undefined || !server.listening) {
       this.serverClosePromise = Promise.resolve();
@@ -782,114 +536,90 @@ class Daemon {
   private async closeAllSessions(): Promise<void> {
     const states = [...this.sessions.values()];
     this.sessions.clear();
-    const closers: Array<Promise<void>> = [];
-    for (const state of states) {
-      if (state.idleTimer !== undefined) {
-        clearTimeout(state.idleTimer);
-        state.idleTimer = undefined;
-      }
-      const runtime = state.runtime;
-      state.runtime = undefined;
-      if (runtime !== undefined) {
-        closers.push(
-          (async () => {
-            try {
-              await runtime.close();
-            } catch {
-              // Shutdown still proceeds when a runtime fails to close.
-            }
-          })(),
-        );
-      }
-    }
-    await Promise.all(closers);
+    const failures: string[] = [];
+    await Promise.all(
+      states.map(async (state) => {
+        const runtime = state.runtime;
+        this.deactivate(state);
+        if (runtime === undefined) return;
+        try {
+          await runtime.close();
+        } catch (error) {
+          failures.push(`${state.name}: ${errorMessage(error)}`);
+        }
+      }),
+    );
+    if (failures.length > 0) throw new Error(`Failed to close sessions: ${failures.join('; ')}`);
   }
 
-  private destroyIdleSockets(keep?: Socket): void {
+  private destroySockets(keep?: Socket, idleOnly = false): void {
     for (const socket of this.sockets) {
-      if (socket === keep) {
-        continue;
-      }
-      if (!socket.writableEnded) {
-        socket.destroy();
-      }
-    }
-  }
-
-  private destroyAllSockets(): void {
-    for (const socket of this.sockets) {
+      if (socket === keep || (idleOnly && socket.writableEnded)) continue;
       socket.destroy();
     }
   }
 
   private async cleanup(): Promise<void> {
-    if (this.cleaned) {
-      return;
-    }
-    this.cleaned = true;
     this.clearDaemonIdleTimer();
     for (const state of this.sessions.values()) {
-      if (state.idleTimer !== undefined) {
-        clearTimeout(state.idleTimer);
-        state.idleTimer = undefined;
-      }
+      if (state.idleTimer !== undefined) clearTimeout(state.idleTimer);
     }
     this.sessions.clear();
-    await safeUnlink(this.socketPath).catch(() => {});
+    await safeUnlink(this.socketPath);
     await this.releaseLock();
   }
 
   private async performShutdown(stopSocket?: Socket): Promise<void> {
     const closePromise = this.closeServer();
+    let failure: Error | undefined;
     try {
       await this.waitForDrain();
-      await this.closeAllSessions();
-      if (stopSocket !== undefined) {
-        await this.sendResponse(stopSocket, { ok: true, result: '' });
+      try {
+        await this.closeAllSessions();
+      } catch (error) {
+        failure = toError(error);
       }
-      this.destroyIdleSockets(stopSocket);
+      try {
+        await this.cleanup();
+      } catch (error) {
+        failure ??= toError(error);
+      }
+      if (stopSocket !== undefined) {
+        if (failure !== undefined) {
+          await this.sendResponse(stopSocket, { ok: false, error: errorMessage(failure) });
+        } else {
+          await this.sendResponse(stopSocket, { ok: true, result: '' });
+        }
+      }
+      this.destroySockets(stopSocket, true);
       await waitWithTimeout(closePromise, SHUTDOWN_SOCKET_WAIT_MS);
-      this.destroyAllSockets();
+      this.destroySockets();
       await waitWithTimeout(closePromise, SHUTDOWN_SOCKET_FINAL_WAIT_MS);
     } finally {
       await this.cleanup().catch(() => {});
-      process.exit(0);
+      process.exit(failure !== undefined ? 1 : 0);
     }
   }
 
   private async sendResponse(socket: Socket, response: WireResponse): Promise<void> {
-    if (socket.destroyed || socket.writableEnded) {
-      return;
-    }
+    if (socket.destroyed || socket.writableEnded) return;
     let frame: Buffer;
     try {
       frame = encodeFrame(response);
     } catch {
       frame = encodeFrame({ ok: false, error: 'response encoding failed' });
     }
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = (): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        socket.removeListener('close', finish);
-        socket.removeListener('error', finish);
-        resolve();
-      };
-      socket.once('close', finish);
-      socket.once('error', finish);
-      socket.end(frame, finish);
-    });
+    try {
+      await writeFrame(socket, frame, true);
+    } catch {
+      // The client disconnected before receiving the response.
+    }
   }
 }
 
 function isMainModule(): boolean {
   const entry = process.argv[1];
-  if (entry === undefined) {
-    return false;
-  }
+  if (entry === undefined) return false;
   try {
     return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
   } catch {
@@ -899,16 +629,11 @@ function isMainModule(): boolean {
 
 async function main(): Promise<void> {
   const daemon = new Daemon(resolveLpxHome());
-  const started = await daemon.start();
-  if (!started) {
-    return;
-  }
+  if (!(await daemon.start())) return;
   let signalCount = 0;
   const handleSignal = (signal: NodeJS.Signals): void => {
     signalCount++;
-    if (signalCount > 1) {
-      process.exit(signal === 'SIGINT' ? 130 : 143);
-    }
+    if (signalCount > 1) process.exit(signal === 'SIGINT' ? 130 : 143);
     void daemon.shutdown().catch(() => process.exit(1));
   };
   process.on('SIGTERM', () => handleSignal('SIGTERM'));

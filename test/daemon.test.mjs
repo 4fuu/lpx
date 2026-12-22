@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  access,
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,6 +22,7 @@ import { request } from '../dist/client.js';
 
 const testDirectory = path.dirname(fileURLToPath(import.meta.url));
 const daemonSource = path.resolve(testDirectory, '../dist/daemon.js');
+const clientSource = path.resolve(testDirectory, '../dist/client.js');
 
 const STUB_RUNTIME = `
 import { appendFileSync } from 'node:fs';
@@ -24,7 +36,11 @@ export class Runtime {
     return 'called:' + tool;
   }
   async close() {
-    appendFileSync(process.env.STUB_LOG, 'close:' + path.basename(this.dir) + '\\n');
+    const name = path.basename(this.dir);
+    appendFileSync(process.env.STUB_LOG, 'close:' + name + '\\n');
+    if (process.env.FAIL_CLOSE_SESSION === name) {
+      throw new Error('cookie save failed for ' + name);
+    }
   }
   async importState(filePath) {
     appendFileSync(process.env.STUB_LOG, 'import:' + path.basename(this.dir) + ':' + filePath + '\\n');
@@ -176,13 +192,14 @@ async function waitForPidGone(pid, timeoutMs = 5000) {
   throw new Error(`daemon pid ${pid} did not exit`);
 }
 
-async function startStubDaemon({ idleMs }) {
+async function startStubDaemon({ idleMs, failCloseSession }) {
   const root = await mkdtemp(path.join(tmpdir(), 'lpx-stub-daemon-'));
   const daemonDirectory = path.join(root, 'daemon');
   const home = path.join(root, 'home');
   const logPath = path.join(root, 'stub.log');
   await mkdir(daemonDirectory, { recursive: true });
   await copyFile(daemonSource, path.join(daemonDirectory, 'daemon.js'));
+  await copyFile(clientSource, path.join(daemonDirectory, 'client.js'));
   await writeFile(path.join(daemonDirectory, 'runtime.js'), STUB_RUNTIME);
   await writeFile(path.join(daemonDirectory, 'page.js'), STUB_PAGE);
   const child = spawn(process.execPath, [path.join(daemonDirectory, 'daemon.js')], {
@@ -191,6 +208,7 @@ async function startStubDaemon({ idleMs }) {
       LPX_HOME: home,
       LPX_IDLE_MS: String(idleMs),
       STUB_LOG: logPath,
+      FAIL_CLOSE_SESSION: failCloseSession ?? '',
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -229,6 +247,8 @@ test('session ops are isolated, serialized, bounded, and redact fill input', asy
       assert.equal(await request('alpha', 'echo', ['hello']), 'hello');
       assert.equal(await request('beta', 'echo', ['world']), 'world');
       assert.equal(await request('observer', 'sessions', []), 'alpha\nbeta');
+      assert.equal(await request('unused', 'clear', []), '');
+      assert.equal(await request('observer', 'sessions', []), 'alpha\nbeta');
 
       const first = request('alpha', 'delay', ['120']);
       await waitForLog(daemon.logPath, 'begin:delay:120');
@@ -248,6 +268,7 @@ test('session ops are isolated, serialized, bounded, and redact fill input', asy
       assert.equal(await request('alpha', 'import', [statePath]), '');
       assert.equal(await request('alpha', 'export', [statePath]), '');
       assert.equal(await request('alpha', 'clear', []), '');
+      assert.equal(await request('observer', 'sessions', []), 'beta');
       const runtimeLog = await readFile(daemon.logPath, 'utf8');
       assert.ok(runtimeLog.includes(`import:alpha:${statePath}`), runtimeLog);
       assert.ok(runtimeLog.includes(`export:alpha:${statePath}`), runtimeLog);
@@ -273,6 +294,28 @@ test('session ops are isolated, serialized, bounded, and redact fill input', asy
       assert.equal(await request('alpha', 'close', []), '');
       assert.equal(await request('observer', 'sessions', []), 'beta');
       await assert.rejects(request('../escape', 'sessions', []), /invalid session name/);
+    });
+  } finally {
+    await daemon.cleanup();
+  }
+});
+
+test('state operations do not leave unused or closed sessions active', async () => {
+  const daemon = await startStubDaemon({ idleMs: 60000 });
+  try {
+    await withHome(daemon.home, async () => {
+      const statePath = path.join(daemon.root, 'state.json');
+      assert.equal(await request('unused-clear', 'clear', []), '');
+      assert.equal(await request('observer', 'sessions', []), '');
+      assert.equal(await request('unused-import', 'import', [statePath]), '');
+      assert.equal(await request('observer', 'sessions', []), '');
+      assert.equal(await request('unused-export', 'export', [statePath]), '');
+      assert.equal(await request('observer', 'sessions', []), '');
+
+      assert.equal(await request('active', 'echo', ['value']), 'value');
+      assert.equal(await request('observer', 'sessions', []), 'active');
+      assert.equal(await request('active', 'clear', []), '');
+      assert.equal(await request('observer', 'sessions', []), '');
     });
   } finally {
     await daemon.cleanup();
@@ -335,6 +378,74 @@ test('stop flushes in-flight work and exits daemon', async () => {
     });
   } finally {
     await daemon.cleanup();
+  }
+});
+
+test('stop propagates close failures after trying all sessions', async () => {
+  const daemon = await startStubDaemon({ idleMs: 60000, failCloseSession: 'alpha' });
+  try {
+    await withHome(daemon.home, async () => {
+      assert.equal(await request('alpha', 'echo', ['a']), 'a');
+      assert.equal(await request('beta', 'echo', ['b']), 'b');
+      assert.equal(await request('observer', 'sessions', []), 'alpha\nbeta');
+
+      await assert.rejects(request('observer', 'stop', []), (error) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /cookie save failed for alpha/);
+        return true;
+      });
+      const code = await waitForChildExit(daemon.child, 5000);
+      assert.equal(code, 1);
+      const log = await readFile(daemon.logPath, 'utf8');
+      assert.match(log, /close:alpha/);
+      assert.match(log, /close:beta/);
+      assert.equal(await pathExists(path.join(daemon.home, 'daemon.sock')), false);
+      assert.equal(await pathExists(path.join(daemon.home, 'daemon.lock')), false);
+    });
+  } finally {
+    await daemon.cleanup();
+  }
+});
+
+test('insecure or unsafe LPX_HOME is rejected before connecting', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lpx-home-test-'));
+  try {
+    const insecure = path.join(root, 'insecure');
+    await mkdir(insecure);
+    await chmod(insecure, 0o755);
+    await withHome(insecure, async () => {
+      await assert.rejects(request('session', 'sessions', []), /LPX_HOME must not be accessible/);
+    });
+    assert.equal((await stat(insecure)).mode & 0o777, 0o755);
+    assert.equal(await pathExists(path.join(insecure, 'daemon.sock')), false);
+    assert.equal(await pathExists(path.join(insecure, 'daemon.lock')), false);
+
+    const ownerOnly = path.join(root, 'owner-only');
+    await mkdir(ownerOnly);
+    await chmod(ownerOnly, 0o500);
+    await withHome(ownerOnly, async () => {
+      await assert.rejects(request('session', 'sessions', []), /LPX_HOME must be accessible/);
+    });
+    assert.equal((await stat(ownerOnly)).mode & 0o777, 0o500);
+
+    const target = path.join(root, 'target');
+    await mkdir(target);
+    await chmod(target, 0o700);
+    const link = path.join(root, 'link');
+    await symlink(target, link);
+    await withHome(link, async () => {
+      await assert.rejects(request('session', 'sessions', []), /LPX_HOME must not be a symlink/);
+    });
+    assert.equal((await stat(target)).mode & 0o777, 0o700);
+    assert.equal(await pathExists(path.join(target, 'daemon.sock')), false);
+
+    const longHome = path.join(root, 'x'.repeat(120));
+    await withHome(longHome, async () => {
+      await assert.rejects(request('session', 'sessions', []), /Unix socket path is too long/);
+    });
+    assert.equal(await pathExists(longHome), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
