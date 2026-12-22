@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, test } from 'node:test'
+import { ROOT_HELP } from '../dist/help.js'
 import { Runtime } from '../dist/runtime.js'
 import { runPage } from '../dist/page.js'
 
@@ -241,6 +242,24 @@ function parseLeadingId(line) {
   assert.ok(match, `expected numeric node id in tree line: ${line}`)
   return match[1]
 }
+
+test('the help workflow reads the next article using the live snapshot ID', async () => {
+  const example = ROOT_HELP.split('USAGE AND OUTPUT')[0]
+  const steps = [...example.matchAll(/^ +lpx (.+)$/gm)].map(([, command]) => command.split(' '))
+  assert.deepEqual(steps.map(([op]) => op), ['open', 'snapshot', 'click', 'wait', 'read'])
+  await withRuntime(async (runtime) => {
+    const values = { URL: `${server.origin}/article` }
+    let result
+    for (const [op, ...args] of steps) {
+      result = await runPage(runtime, op, args.map(arg => values[arg] ?? arg.replace(/^'|'$/g, '')))
+      if (op === 'snapshot') {
+        const button = result.split('\n').find(line => line.includes("[i] button 'Next article'"))
+        values['@ID'] = `@${parseLeadingId(button)}`
+      }
+    }
+    assert.equal(JSON.parse(result).title, 'Fixture Article Two After Swap')
+  })
+})
 
 test('open, read plain and JSON, and current-page reads stay on the live page', async () => {
   await withRuntime(async (runtime) => {
