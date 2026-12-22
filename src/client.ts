@@ -244,29 +244,6 @@ export async function assertSafeExportTarget(home: string, filePath: string): Pr
 }
 
 export function connectUnixSocket(socketPath: string, timeoutMs: number): Promise<Socket | null> {
-  return new Promise((resolve) => {
-    const socket = createConnection({ path: socketPath });
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const finish = (result: Socket | null): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.removeListener('connect', onConnect);
-      socket.removeListener('error', onError);
-      if (result === null) socket.destroy();
-      resolve(result);
-    };
-    const onConnect = (): void => finish(socket);
-    const onError = (): void => finish(null);
-    socket.on('error', () => {});
-    timer = setTimeout(() => finish(null), timeoutMs);
-    socket.once('connect', onConnect);
-    socket.once('error', onError);
-  });
-}
-
-export function connectExistingDaemonSocket(socketPath: string, timeoutMs: number): Promise<Socket | null> {
   return new Promise((resolve, reject) => {
     const socket = createConnection({ path: socketPath });
     let settled = false;
@@ -394,7 +371,7 @@ export async function request(session: string, op: string, args: string[]): Prom
   if (operation === 'stop') {
     await validatePrivateDirIfExists(home, 'LPX_HOME');
     const socketPath = daemonSocketPath(home);
-    const existing = await connectExistingDaemonSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
+    const existing = await connectUnixSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
     if (existing === null) return '';
     socket = existing;
   } else {
