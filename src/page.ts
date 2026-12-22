@@ -38,14 +38,10 @@ function messageOf(error: unknown): string {
 }
 
 function statusText(text: string): string {
-  const pageUrlIndex = text.lastIndexOf('Page url:')
-  if (pageUrlIndex !== -1) {
-    const rest = text.slice(pageUrlIndex)
-    const titleIndex = rest.indexOf(', title:')
-    return titleIndex === -1 ? rest : rest.slice(0, titleIndex)
-  }
   const titleIndex = text.indexOf(', title:')
-  return titleIndex === -1 ? text : text.slice(0, titleIndex)
+  const head = titleIndex === -1 ? text : text.slice(0, titleIndex)
+  const pageUrlIndex = head.lastIndexOf('Page url:')
+  return pageUrlIndex === -1 ? head : head.slice(pageUrlIndex)
 }
 
 function normalizeError(error: unknown): Error {
@@ -341,16 +337,36 @@ async function wait(page: Page, args: string[]): Promise<string> {
 
 async function back(page: Page, args: string[]): Promise<string> {
   if (args.length !== 0) invalid('back takes no arguments')
-  const historyText = await callTool(page, 'evaluate', { script: 'history.length' })
-  const historyLength = Number(historyText.trim())
-  if (!Number.isFinite(historyLength) || historyLength <= 1) {
+  const result = await callTool(page, 'evaluate', {
+    script: `new Promise(function (resolve) {
+  var done = false;
+  function onPop() {
+    if (done) return;
+    done = true;
+    window.removeEventListener('popstate', onPop);
+    resolve('moved');
+  }
+  window.addEventListener('popstate', onPop);
+  history.back();
+  setTimeout(function () {
+    if (done) return;
+    done = true;
+    window.removeEventListener('popstate', onPop);
+    resolve('stayed');
+  }, 100);
+})`
+  })
+  const outcome = result.trim().replace(/^"(.*)"$/, '$1')
+  if (outcome === 'moved') {
+    return callTool(page, 'getUrl')
+  }
+  if (outcome === 'stayed') {
     throw codedError(
       'NO_HISTORY',
-      'no previous page in this session history; Lightpanda records same-document history only, so back works after in-page navigation such as pushState, not across pages opened with open'
+      'no earlier page in this session history; Lightpanda records same-document history only, so back works after in-page navigation such as pushState, not across pages opened with open'
     )
   }
-  await callTool(page, 'evaluate', { script: 'history.back()' })
-  return callTool(page, 'getUrl')
+  throw codedError('BACK_FAILED', `Unexpected back result: ${result}`)
 }
 
 export async function runPage(

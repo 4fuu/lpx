@@ -145,7 +145,7 @@ function largePageHtml(kb) {
 }
 
 function title404Html() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>HTTP 404 Explained</title></head><body><main><h1>HTTP 404 Explained</h1><button id="go" type="button">Go</button><div id="out"></div></main><script>document.getElementById('go').addEventListener('click', function () { document.getElementById('out').textContent = 'clicked'; });</script></body></html>`
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Page url: HTTP 404</title></head><body><main><h1>Page url: HTTP 404</h1><button id="go" type="button">Go</button><div id="out"></div></main><script>document.getElementById('go').addEventListener('click', function () { document.getElementById('go').setAttribute('data-clicked', 'yes'); document.getElementById('out').textContent = 'clicked'; });</script></body></html>`
 }
 
 function notFoundArticleHtml() {
@@ -323,12 +323,16 @@ test('click swaps the article without reload, snapshot IDs work, and delayed swa
   })
 })
 
-test('title containing HTTP 404 does not reject a successful click', async () => {
+test('title containing Page url: HTTP 404 does not reject a successful click', async () => {
   await withRuntime(async (runtime) => {
     await runPage(runtime, 'open', [`${server.origin}/title404`])
     const clicked = await runPage(runtime, 'click', ['#go'])
-    assert.match(clicked, /HTTP 200 OK, title: HTTP 404 Explained/)
-    assert.equal(await runtime.call('evaluate', { script: "document.getElementById('out').textContent" }), 'clicked')
+    assert.match(clicked, /HTTP 200 OK, title: Page url: HTTP 404/)
+    assert.equal(await runtime.call('evaluate', { script: "document.getElementById('go').getAttribute('data-clicked')" }), 'yes')
+    assert.match(await runPage(runtime, 'html', []), /data-clicked="yes"/)
+    const parsed = JSON.parse(await runPage(runtime, 'read', ['--json']))
+    assert.equal(typeof parsed.isArticle, 'boolean')
+    assert.equal(parsed.url, `${server.origin}/title404`)
   })
 })
 
@@ -382,9 +386,24 @@ test('fill, press, scroll, and back respect value redaction and history limits',
     await runPage(runtime, 'click', ['#next'])
     assert.equal(await runtime.call('getUrl'), `${server.origin}/article/2`)
     assert.equal(await runPage(runtime, 'back', []), `${server.origin}/article?delay=50`)
+    await assert.rejects(runPage(runtime, 'back', []), (error) => {
+      assert.equal(error.code, 'NO_HISTORY')
+      return true
+    })
     assert.match(await runPage(runtime, 'read', []), /first fixture article is rendered/)
     assert.equal(requestCount(), before)
     assert.equal(await runtime.call('evaluate', { script: 'window.__boot' }), boot)
+  })
+
+  await withRuntime(async (runtime) => {
+    const url = `${server.origin}/article?delay=50`
+    await runPage(runtime, 'open', [url])
+    await runtime.call('evaluate', { script: "history.pushState(null, '', location.href); 'ok'" })
+    assert.equal(await runPage(runtime, 'back', []), url)
+    await assert.rejects(runPage(runtime, 'back', []), (error) => {
+      assert.equal(error.code, 'NO_HISTORY')
+      return true
+    })
   })
 })
 
@@ -462,6 +481,13 @@ test('failed HTTP navigation blocks read until recovery, stays isolated, and cle
       assert.match(html, /Missing Article 404/)
       const markdown = await runPage(pageA, 'markdown', [])
       assert.match(markdown, /# Missing Article 404/)
+      assert.equal(requestCount(), requestsAfterFailure)
+
+      await assert.rejects(runPage(pageA, 'click', ['#next']), (error) => {
+        assert.equal(error.code, 'HTTP_ERROR')
+        assert.match(error.message, /HTTP 404/)
+        return true
+      })
       assert.equal(requestCount(), requestsAfterFailure)
 
       const callsBeforeRejectedRead = pageA.calls.length
