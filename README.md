@@ -21,16 +21,14 @@ Start with `lpx --help`. The offline guide includes commands, examples, output f
 - Node.js 22.23.4 or newer on macOS or Linux (glibc), x64 or arm64.
 - npm installs the matching Lightpanda binary automatically through `@lightpanda/browser`. To use an existing binary, set `LIGHTPANDA_EXECUTABLE_PATH`.
 
-## Install from a checkout
-
-lpx is not yet published to npm. From the repository root, run:
+## Install
 
 ```sh
-npm ci
-npm pack
-npm install -g ./4fuu-lpx-0.1.0.tgz
+npm install -g @4fu/lpx
 lpx --help
 ```
+
+To install from a checkout, run `npm ci` and then `npm install -g "./$(npm pack --silent)"` from the repository root.
 
 ## Quick start
 
