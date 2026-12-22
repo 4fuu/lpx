@@ -153,8 +153,10 @@ test('isolates runtimes, keeps JS state across calls, and reopens after close', 
       const beta = new Runtime(dirB);
       try {
         await assertPrivateDirectory(dirA);
+        assert.equal(alpha.active, false);
         const navigated = await alpha.call('goto', { url: `${fixture.base}/state` });
         assert.match(navigated, /Navigated/);
+        assert.equal(alpha.active, true);
 
         await alpha.call('evaluate', {
           script: `window.__leak = 'alpha'; globalThis.__counter = 41; localStorage.setItem('probe-local', 'alpha'); document.cookie = 'client=alpha; Path=/'; 'stored'`,
@@ -177,8 +179,11 @@ test('isolates runtimes, keeps JS state across calls, and reopens after close', 
         assert.deepEqual(betaState, { hasLeak: false, local: null, cookieNames: [] });
 
         await assert.rejects(() => alpha.call('notATool'), /Tool not found/);
+        assert.equal(alpha.active, true);
         await alpha.close();
+        assert.equal(alpha.active, false);
         await alpha.call('goto', { url: `${fixture.base}/state` });
+        assert.equal(alpha.active, true);
         const reopenedCookies = await documentCookieNames(alpha);
         assert.deepEqual(reopenedCookies, ['client']);
       } finally {
@@ -241,13 +246,16 @@ test('refuses non-regular export destinations without closing the live page', as
       try {
         await runtime.call('goto', { url: `${fixture.base}/state` });
         await runtime.call('evaluate', { script: `window.__live = 7; 'ok'` });
+        assert.equal(runtime.active, true);
 
         await assert.rejects(() => runtime.exportState(socketPath), /regular file/);
         assert.equal((await lstat(socketPath)).isSocket(), true);
+        assert.equal(runtime.active, true);
         await assert.rejects(() => runtime.exportState(linkPath), /regular file/);
         assert.equal((await lstat(linkPath)).isSymbolicLink(), true);
         assert.equal(await readFile(targetPath, 'utf8'), 'keep');
         await assert.rejects(() => runtime.exportState(root), /regular file/);
+        assert.equal(runtime.active, true);
 
         const state = JSON.parse(await runtime.call('evaluate', {
           script: `({ live: window.__live })`,
@@ -324,7 +332,7 @@ test('restores HttpOnly cookies after restart and leaves no stale state after lo
   }
 });
 
-test('validates imported CDP cookie arrays and clears live state', async () => {
+test('validates imports before closing, preserves live state, and clears cookies', async () => {
   const fixture = await startFixture();
   try {
     await withTempRoot(async (root) => {
@@ -340,6 +348,13 @@ test('validates imported CDP cookie arrays and clears live state', async () => {
         const imported = await readMe(target, fixture.base);
         assert.equal(imported.hasSid, true);
         assert.equal(imported.sidValid, true);
+        assert.equal(target.active, true);
+        await target.call('evaluate', { script: `window.__importLive = 99; 'ok'` });
+
+        const missing = path.join(root, 'missing.json');
+        await assert.rejects(() => target.importState(missing), /does not exist/);
+        assert.equal(target.active, true);
+        assert.equal(await target.call('evaluate', { script: 'window.__importLive' }), '99');
 
         const invalidFiles = [
           ['object.json', '{}', /JSON array/],
@@ -351,10 +366,16 @@ test('validates imported CDP cookie arrays and clears live state', async () => {
           const file = path.join(root, name);
           await writeFile(file, contents, { mode: 0o600 });
           await assert.rejects(() => target.importState(file), pattern);
+          assert.equal(target.active, true);
+          assert.equal(await target.call('evaluate', { script: 'window.__importLive' }), '99');
         }
 
         const stillValid = await readMe(target, fixture.base);
         assert.equal(stillValid.sidValid, true);
+        await target.close();
+        assert.equal(target.active, false);
+        const persisted = await readMe(target, fixture.base);
+        assert.equal(persisted.sidValid, true);
 
         await target.clear();
         const cleared = await readMe(target, fixture.base);
@@ -450,10 +471,12 @@ test('does not replay a call after process death', async () => {
     const runtime = new Runtime(path.join(root, 'death'));
     try {
       await assert.rejects(() => runtime.call('goto', { url: 'http://127.0.0.1/' }), /exited|code 7/);
+      assert.equal(runtime.active, false);
       assert.equal(await readFile(counter, 'utf8'), '1');
 
       const result = await runtime.call('goto', { url: 'http://127.0.0.1/' });
       assert.equal(result, 'ok');
+      assert.equal(runtime.active, true);
       assert.equal(await readFile(counter, 'utf8'), '2');
     } finally {
       await runtime.close().catch(() => undefined);
@@ -485,6 +508,7 @@ test('bounds a hung tool call and kills the process', async () => {
         () => runtime.call('goto', { url: 'http://127.0.0.1/', timeout: 50 }),
         /timed out/,
       );
+      assert.equal(runtime.active, false);
       assert.ok(Date.now() - started < 5000, 'hung call should be bounded');
       assert.equal(await readFile(counter, 'utf8'), '1');
     } finally {

@@ -32,6 +32,7 @@ type ExitResult = {
 };
 
 type PendingRequest = {
+  id: number;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -42,7 +43,7 @@ type ChildState = {
   proc: ChildProcessWithoutNullStreams;
   tempJar: string;
   nextId: number;
-  pending: Map<number, PendingRequest>;
+  pending: PendingRequest | null;
   stdoutBuffer: string;
   decoder: StringDecoder;
   exited: boolean;
@@ -237,6 +238,11 @@ export class Runtime {
     this.cookieFile = path.join(resolved, COOKIE_FILE);
   }
 
+  /** Whether a browser child is currently running for this session. */
+  get active(): boolean {
+    return this.child !== null && !this.child.exited;
+  }
+
   /**
    * Invoke one MCP tool. The browser process and page start lazily.
    *
@@ -250,11 +256,6 @@ export class Runtime {
     }
     if (!isRecord(args)) {
       return Promise.reject(new Error('Tool arguments must be an object'));
-    }
-    try {
-      assertStdinLimit(requestLine(1, 'tools/call', { name: tool, arguments: args }));
-    } catch (error) {
-      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)));
     }
     return this.runExclusive(async () => {
       const child = await this.ensureChild();
@@ -270,16 +271,17 @@ export class Runtime {
   }
 
   /**
-   * Close any live browser process, then replace the stored cookies with a
-   * validated CDP cookie JSON array from `file`.
+   * Validate a CDP cookie JSON array from `file`, close any live browser
+   * process, then replace the stored cookies. An invalid file leaves the live
+   * page and stored cookies unchanged.
    */
   importState(file: string): Promise<void> {
     if (typeof file !== 'string' || file.length === 0) {
       return Promise.reject(new Error('Import path must be a non-empty string'));
     }
     return this.runExclusive(async () => {
-      await this.closeLocked();
       const cookies = await readCookieFile(file, 'Imported cookie state');
+      await this.closeLocked();
       await this.writeInternalCookies(cookies);
     });
   }
@@ -373,7 +375,7 @@ export class Runtime {
       proc,
       tempJar,
       nextId: 0,
-      pending: new Map(),
+      pending: null,
       stdoutBuffer: '',
       decoder,
       exited: false,
@@ -448,9 +450,9 @@ export class Runtime {
     if (!isRecord(message)) return;
     if (typeof message.id !== 'number') return;
 
-    const pending = child.pending.get(message.id);
-    if (!pending) return;
-    child.pending.delete(message.id);
+    const pending = child.pending;
+    if (pending === null || pending.id !== message.id) return;
+    child.pending = null;
     clearTimeout(pending.timer);
 
     if ('error' in message) {
@@ -479,20 +481,20 @@ export class Runtime {
     }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        const pending = child.pending.get(id);
-        if (!pending) return;
-        child.pending.delete(id);
+        const pending = child.pending;
+        if (pending === null || pending.id !== id) return;
+        child.pending = null;
         const error = new Error(`Lightpanda ${method} timed out after ${timeoutMs} ms`);
         pending.reject(error);
         this.abortChild(child, error);
       }, timeoutMs);
 
-      child.pending.set(id, { resolve, reject, timer, method });
+      child.pending = { id, resolve, reject, timer, method };
       child.proc.stdin.write(line, (error) => {
         if (!error) return;
-        const pending = child.pending.get(id);
-        if (!pending) return;
-        child.pending.delete(id);
+        const pending = child.pending;
+        if (pending === null || pending.id !== id) return;
+        child.pending = null;
         clearTimeout(pending.timer);
         const failure = new Error('Failed to write to Lightpanda process');
         pending.reject(failure);
@@ -535,12 +537,11 @@ export class Runtime {
   }
 
   private rejectPending(child: ChildState, error: Error): void {
-    const pending = [...child.pending.values()];
-    child.pending.clear();
-    for (const request of pending) {
-      clearTimeout(request.timer);
-      request.reject(error);
-    }
+    const pending = child.pending;
+    child.pending = null;
+    if (pending === null) return;
+    clearTimeout(pending.timer);
+    pending.reject(error);
   }
 
   private abortChild(child: ChildState, error: Error): void {
