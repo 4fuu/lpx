@@ -29,16 +29,22 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function withoutTitle(text: string): string {
+  const index = text.indexOf(', title:')
+  return index === -1 ? text : text.slice(0, index)
+}
+
 function normalizeError(error: unknown): Error {
   const message = messageOf(error)
   if (NO_PAGE_PATTERN.test(message)) {
     return codedError('NO_PAGE', 'no page is loaded; run open first')
   }
-  const httpMatch = message.match(HTTP_ERROR_PATTERN)
+  const statusMessage = withoutTitle(message)
+  const httpMatch = statusMessage.match(HTTP_ERROR_PATTERN)
   if (httpMatch) {
     return codedError('HTTP_ERROR', message)
   }
-  if (TIMEOUT_ERROR_PATTERN.test(message) || TIMEOUT_PATTERN.test(message)) {
+  if (TIMEOUT_ERROR_PATTERN.test(message) || TIMEOUT_PATTERN.test(statusMessage)) {
     return codedError('TIMEOUT', message)
   }
   if (error instanceof Error) return error
@@ -46,10 +52,11 @@ function normalizeError(error: unknown): Error {
 }
 
 function checkActionText(text: string): void {
-  if (TIMEOUT_PATTERN.test(text)) {
+  const statusText = withoutTitle(text)
+  if (TIMEOUT_PATTERN.test(statusText)) {
     throw codedError('TIMEOUT', `Navigation timed out: ${text}`)
   }
-  if (HTTP_ERROR_PATTERN.test(text)) {
+  if (HTTP_ERROR_PATTERN.test(statusText)) {
     throw codedError('HTTP_ERROR', text)
   }
 }
@@ -253,6 +260,14 @@ async function wait(page: Page, args: string[]): Promise<string> {
 
 async function back(page: Page, args: string[]): Promise<string> {
   if (args.length !== 0) invalid('back takes no arguments')
+  const historyText = await callTool(page, 'evaluate', { script: 'history.length' })
+  const historyLength = Number(historyText.trim())
+  if (!Number.isFinite(historyLength) || historyLength <= 1) {
+    throw codedError(
+      'NO_HISTORY',
+      'no previous page in this session history; Lightpanda records same-document history only, so back works after in-page navigation such as pushState, not across pages opened with open'
+    )
+  }
   await callTool(page, 'evaluate', { script: 'history.back()' })
   return callTool(page, 'getUrl')
 }
