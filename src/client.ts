@@ -135,6 +135,11 @@ export async function ensurePrivateDir(dir: string, label: string): Promise<void
   validatePrivateDirectory(info, label);
 }
 
+export async function validatePrivateDirIfExists(dir: string, label: string): Promise<void> {
+  const info = await lstatIfExists(dir);
+  if (info !== null) validatePrivateDirectory(info, label);
+}
+
 export async function safeUnlink(filePath: string): Promise<void> {
   try {
     await unlink(filePath);
@@ -347,10 +352,25 @@ export async function request(session: string, op: string, args: string[]): Prom
   const frame = encodeFrame({ v: 1, session: sessionName, op: operation, args: operationArgs });
   if (frame.length - 4 > MAX_REQUEST_BYTES) throw new Error('request too large');
   const home = resolveLpxHome();
-  const socketPath = daemonSocketPath(home);
-  await ensurePrivateDir(home, 'LPX_HOME');
-  if (exportPath !== undefined) await assertSafeExportTarget(home, exportPath);
-  const socket = await connectOrStart(home, socketPath);
+  let socket: Socket;
+  if (operation === 'stop') {
+    await validatePrivateDirIfExists(home, 'LPX_HOME');
+    let socketPath: string;
+    try {
+      socketPath = daemonSocketPath(home);
+    } catch {
+      return '';
+    }
+    const existing = await connectUnixSocket(socketPath, SOCKET_CONNECT_TIMEOUT_MS);
+    if (existing === null) return '';
+    socket = existing;
+  } else {
+    const socketPath = daemonSocketPath(home);
+    await ensurePrivateDir(home, 'LPX_HOME');
+    await ensurePrivateDir(path.join(home, 'sessions'), 'Sessions directory');
+    if (exportPath !== undefined) await assertSafeExportTarget(home, exportPath);
+    socket = await connectOrStart(home, socketPath);
+  }
   let responseText: string;
   try {
     const responsePromise = readFrame(socket);

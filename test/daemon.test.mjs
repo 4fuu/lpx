@@ -83,7 +83,13 @@ import { appendFileSync } from 'node:fs';
 export async function runPage(runtime, op, args) {
   if (op === 'open') {
     await runtime.call('open', {});
+    if (args[2] === '[invalid') {
+      throw new Error('invalid selector');
+    }
     return 'opened';
+  }
+  if (op === 'fail-before') {
+    throw new Error('invalid url');
   }
   if (op === 'html') {
     return runtime.html();
@@ -547,6 +553,64 @@ test('insecure or unsafe LPX_HOME is rejected before connecting', async () => {
   }
 });
 
+test('failed page commands reflect runtime.active in session listing', async () => {
+  const daemon = await startStubDaemon({ idleMs: 60000 });
+  try {
+    await withHome(daemon.home, async () => {
+      await assert.rejects(
+        request('live', 'open', ['http://example.test', '--wait-selector', '[invalid']),
+        /invalid selector/,
+      );
+      assert.equal(await request('observer', 'sessions', []), 'live');
+      assert.equal(await request('live', 'html', []), '<html>ok</html>');
+
+      await assert.rejects(request('dead', 'fail-before', []), /invalid url/);
+      assert.equal(await request('observer', 'sessions', []), 'live');
+      await assert.rejects(request('dead', 'html', []), /NO_PAGE|no page is loaded/);
+    });
+  } finally {
+    await daemon.cleanup();
+  }
+});
+
+test('cold stop does not spawn and startup permission failures surface promptly', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lpx-perm-'));
+  const home = path.join(root, 'home');
+  const sessions = path.join(home, 'sessions');
+  await mkdir(home, { recursive: true });
+  await chmod(home, 0o700);
+  await mkdir(sessions);
+  await chmod(sessions, 0o755);
+  try {
+    await withHome(home, async () => {
+      const started = Date.now();
+      await assert.rejects(
+        request('session', 'sessions', []),
+        /Sessions directory must not be accessible/,
+      );
+      assert.ok(Date.now() - started < 2000);
+      assert.equal(await pathExists(path.join(home, 'daemon.sock')), false);
+      assert.equal(await pathExists(path.join(home, 'daemon.lock')), false);
+      assert.equal(await pathExists(path.join(home, 'daemon.start.lock')), false);
+
+      const stopStarted = Date.now();
+      assert.equal(await request('session', 'stop', []), '');
+      assert.ok(Date.now() - stopStarted < 2000);
+      assert.equal(await pathExists(path.join(home, 'daemon.sock')), false);
+      assert.equal(await pathExists(path.join(home, 'daemon.lock')), false);
+      assert.equal(await pathExists(path.join(home, 'daemon.start.lock')), false);
+    });
+
+    const missingHome = path.join(root, 'missing-home');
+    await withHome(missingHome, async () => {
+      assert.equal(await request('session', 'stop', []), '');
+    });
+    assert.equal(await pathExists(missingHome), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('real request keeps live page after rejected export', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'lpx-real-'));
   const server = createServer((_request, response) => {
@@ -571,6 +635,10 @@ test('real request keeps live page after rejected export', async () => {
       );
       assert.equal(await request('observer', 'sessions', []), 'a');
       assert.match(await request('a', 'html', []), /real-page-ok/);
+
+      await assert.rejects(request('b', 'open', [url, '--wait-selector', '[invalid']));
+      assert.ok((await request('observer', 'sessions', [])).split('\n').includes('b'));
+      assert.match(await request('b', 'html', []), /real-page-ok/);
 
       assert.equal(await request('observer', 'stop', []), '');
       await waitForPidGone(pid, 5000);

@@ -286,9 +286,14 @@ class Daemon {
       default:
         return this.runSessionTask(request.session, async (state) => {
           const runtime = await this.getRuntime(state);
-          const result = await runPage(runtime, request.op, request.args);
-          state.active = true;
-          return result;
+          try {
+            const result = await runPage(runtime, request.op, request.args);
+            state.active = true;
+            return result;
+          } catch (error) {
+            state.active = runtime.active;
+            throw error;
+          }
         });
     }
   }
