@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.tgz
+.lpx-test-*/
+npm-debug.log*
+.DS_Store
