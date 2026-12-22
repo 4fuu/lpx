@@ -202,7 +202,7 @@ export async function breakStaleLockFile(lockPath: string): Promise<void> {
 }
 
 function isInternalHomePath(home: string, target: string): boolean {
-  const relative = path.relative(home, target);
+  const relative = path.relative(home.toLowerCase(), target.toLowerCase());
   if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
     return false;
   }

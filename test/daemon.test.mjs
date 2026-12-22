@@ -6,6 +6,7 @@ import {
   copyFile,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   stat,
@@ -381,6 +382,18 @@ test('export pre-close failure keeps live runtime attached and rejects internal 
       );
       await assertStillLive();
 
+      await assert.rejects(
+        request('a', 'export', [path.join(daemon.home, 'DAEMON.LOCK')]),
+        /Export destination cannot be an internal LPX file/,
+      );
+      await assertStillLive();
+
+      await assert.rejects(
+        request('a', 'export', [path.join(daemon.home, 'SESSIONS', 'a', 'cookies.json')]),
+        /Export destination cannot be an internal LPX file/,
+      );
+      await assertStillLive();
+
       const internalLink = path.join(daemon.root, 'lock-link');
       await symlink(path.join(daemon.home, 'daemon.lock'), internalLink);
       await assert.rejects(
@@ -575,6 +588,60 @@ test('real request keeps live page after rejected export', async () => {
       await new Promise((resolve) => server.close(() => resolve()));
     }
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('differently cased session names keep distinct persisted cookie state', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lpx-case-'));
+  const home = path.join(root, 'home');
+  const upperImport = path.join(root, 'upper-import.json');
+  const lowerImport = path.join(root, 'lower-import.json');
+  const upperExport = path.join(root, 'upper-export.json');
+  const lowerExport = path.join(root, 'lower-export.json');
+  const cookieFile = (value) =>
+    JSON.stringify([
+      { name: 'sid', value, domain: 'example.com', path: '/', secure: false, httpOnly: false },
+    ]);
+  await writeFile(upperImport, cookieFile('upper-cookie'));
+  await writeFile(lowerImport, cookieFile('lower-cookie'));
+  let pid;
+  try {
+    await withHome(home, async () => {
+      assert.equal(await request('Case', 'import', [upperImport]), '');
+      assert.equal(await request('case', 'import', [lowerImport]), '');
+      assert.equal(await request('Case', 'export', [upperExport]), '');
+      assert.equal(await request('case', 'export', [lowerExport]), '');
+
+      assert.equal(JSON.parse(await readFile(upperExport, 'utf8'))[0].value, 'upper-cookie');
+      assert.equal(JSON.parse(await readFile(lowerExport, 'utf8'))[0].value, 'lower-cookie');
+
+      const sessionsRoot = path.join(home, 'sessions');
+      const entries = await readdir(sessionsRoot);
+      assert.ok(entries.includes('~case'), entries.join(','));
+      assert.ok(entries.includes('case'), entries.join(','));
+      const upperPath = path.join(sessionsRoot, '~case', 'cookies.json');
+      const lowerPath = path.join(sessionsRoot, 'case', 'cookies.json');
+      assert.equal(await pathExists(upperPath), true);
+      assert.equal(await pathExists(lowerPath), true);
+      assert.notEqual(upperPath.toLowerCase(), lowerPath.toLowerCase());
+      assert.equal(JSON.parse(await readFile(upperPath, 'utf8'))[0].value, 'upper-cookie');
+      assert.equal(JSON.parse(await readFile(lowerPath, 'utf8'))[0].value, 'lower-cookie');
+
+      const lock = JSON.parse(await readFile(path.join(home, 'daemon.lock'), 'utf8'));
+      pid = lock.pid;
+      assert.equal(await request('observer', 'stop', []), '');
+      await waitForPidGone(pid, 5000);
+    });
+  } finally {
+    if (typeof pid === 'number' && isAlive(pid)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Best-effort test cleanup.
+      }
+      await waitForPidGone(pid, 2000).catch(() => {});
+    }
+    await rm(root, { recursive: true, force: true });
   }
 });
 
