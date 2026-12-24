@@ -198,14 +198,31 @@ async function open(page: Page, args: string[]): Promise<string> {
   return navigation
 }
 
+type ReadFormat = 'text' | 'markdown' | 'html'
+
+function readFormat(value: string): ReadFormat {
+  if (value === 'text' || value === 'markdown' || value === 'html') return value
+  invalid(`read: unknown format ${value}; expected text, markdown or html`)
+}
+
 async function read(page: Page, args: string[]): Promise<string> {
   const { rest, waitSelector } = extractWaitSelector(args, 'read')
   let url: string | undefined
   let json = false
-  for (const token of rest) {
+  let format: ReadFormat = 'text'
+  let formatSeen = false
+  for (let index = 0; index < rest.length; index += 1) {
+    const token = rest[index]!
     if (token === '--json') {
       if (json) invalid('read: --json was specified more than once')
       json = true
+    } else if (token === '--format') {
+      if (formatSeen) invalid('read: --format was specified more than once')
+      const value = rest[index + 1]
+      if (value === undefined) invalid('read: --format requires text, markdown or html')
+      format = readFormat(value)
+      formatSeen = true
+      index += 1
     } else if (token.startsWith('--')) {
       invalid(`read: unknown option ${token}`)
     } else {
@@ -226,12 +243,17 @@ async function read(page: Page, args: string[]): Promise<string> {
     await callTool(page, 'waitForSelector', { selector: waitSelector })
   }
   const finalUrl = await callTool(page, 'getUrl')
-  const html = await callTool(page, 'html')
-  const modelResult = await extract(html, { url: finalUrl })
-  if (json) {
-    return JSON.stringify({ url: finalUrl, ...modelResult })
+  const pageHtml = await callTool(page, 'html')
+  if (format === 'markdown') {
+    const result = await extract(pageHtml, { url: finalUrl, formats: ['markdown'] })
+    return json ? JSON.stringify({ url: finalUrl, ...result }) : (result.markdown ?? '')
   }
-  return modelResult.bodyText ?? ''
+  if (format === 'html') {
+    const result = await extract(pageHtml, { url: finalUrl, formats: ['html'] })
+    return json ? JSON.stringify({ url: finalUrl, ...result }) : (result.html ?? '')
+  }
+  const result = await extract(pageHtml, { url: finalUrl })
+  return json ? JSON.stringify({ url: finalUrl, ...result }) : (result.bodyText ?? '')
 }
 
 async function html(page: Page, args: string[]): Promise<string> {

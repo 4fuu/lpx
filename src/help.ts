@@ -29,11 +29,12 @@ USAGE AND OUTPUT
 PAGE COMMANDS (selected session's live page; navigation uses networkidle)
   open URL [--wait-selector CSS]
       Navigate http(s) URL once, optionally wait for CSS. Prints status.
-  read [URL] [--json] [--wait-selector CSS]
+  read [URL] [--json] [--format text|markdown|html] [--wait-selector CSS]
       With URL: navigate once, then extract. Without URL: read current page
-      only, never reload. Plain output is bodyText or empty. --json outputs one
-      object: url plus webxtract fields including isArticle, title, authors,
-      publishedAt, bodyText, confidence fields, and modelVersion.
+      only, never reload. Plain output is bodyText (default), markdown, or
+      html, or empty. --json outputs url plus webxtract fields: isArticle,
+      title, authors, publishedAt, confidence fields, modelVersion, and the
+      chosen body field. markdown and html add images, codeBlocks, footnotes.
       No automatic Markdown fallback.
   html | markdown       Current rendered HTML or Markdown, no reload.
   snapshot              Semantic tree with numeric backend IDs for @ID.

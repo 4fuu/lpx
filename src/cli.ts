@@ -161,13 +161,23 @@ const COMMANDS: Record<string, Handler> = {
     return req(session, 'open', wait === undefined ? [link] : [link, '--wait-selector', wait]);
   },
   read(session, rest) {
-    const p = cli('read', rest, { json: { type: 'boolean' }, 'wait-selector': { type: 'string' } });
+    const p = cli('read', rest, {
+      json: { type: 'boolean' },
+      format: { type: 'string' },
+      'wait-selector': { type: 'string' },
+    });
     if (p.positionals.length > 1) usage('read accepts at most one URL');
     const link = p.positionals[0] === undefined ? undefined : checkUrl(p.positionals[0]);
+    const rawFormat = p.values['format'];
+    if (rawFormat !== undefined && (typeof rawFormat !== 'string' || !['text', 'markdown', 'html'].includes(rawFormat))) {
+      usage("option '--format' requires text, markdown or html");
+    }
+    const format = typeof rawFormat === 'string' ? rawFormat : undefined;
     const wait = waitSelector(p.values);
     return req(session, 'read', [
       ...(link === undefined ? [] : [link]),
       ...(p.values['json'] === true ? ['--json'] : []),
+      ...(format === undefined ? [] : ['--format', format]),
       ...(wait === undefined ? [] : ['--wait-selector', wait]),
     ]);
   },

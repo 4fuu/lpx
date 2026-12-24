@@ -118,7 +118,7 @@ test('root help is concise, offline, and covers the CLI surface', () => {
   assert.ok(lineCount <= 120, `help has ${lineCount} lines`);
 
   const terms = [
-    '--session', '--wait-selector', '--json', '--stdin',
+    '--session', '--wait-selector', '--json', '--stdin', '--format text|markdown|html',
     'open', 'read', 'html', 'markdown', 'snapshot', 'click', 'fill', 'press', 'scroll', 'wait', 'back',
     'close', 'session list', 'session close', 'stop', 'state import', 'state export', 'state clear',
     'bodyText', 'authors', 'publishedAt', 'isArticle', 'NO_PAGE', 'NO_HISTORY', 'TIMEOUT', 'HTTP_ERROR',
@@ -155,6 +155,7 @@ test('invalid usage exits 2 before contacting the daemon', () => {
     ['open', 'https://example.com', '--bogus'],
     ['read', 'https://example.com', 'extra'], ['read', '--json', '--json'],
     ['read', '--wait-selector'], ['read', '--stdin'], ['read', '--session', 'work'],
+    ['read', '--format'], ['read', '--format', 'yaml'], ['read', '--format', 'text', '--format', 'html'],
     ['html', 'extra'], ['markdown', '--json'], ['snapshot', 'extra'],
     ['click'], ['click', '@0'], ['click', '@abc'], ['click', '@99999999999999999999'], ['click', 'a', 'b'],
     ['fill', '#x'], ['fill', '#x', 'secret-value', '--stdin'],
@@ -185,6 +186,8 @@ test('page and management commands map to daemon ops and args', () => {
     { args: ['read'], expected: { session: 'default', op: 'read', args: [] } },
     { args: ['read', 'https://example.com'], expected: { session: 'default', op: 'read', args: ['https://example.com'] } },
     { args: ['read', '--json'], expected: { session: 'default', op: 'read', args: ['--json'] } },
+    { args: ['read', '--format', 'markdown'], expected: { session: 'default', op: 'read', args: ['--format', 'markdown'] } },
+    { args: ['read', '--json', '--format', 'html', 'https://example.com'], expected: { session: 'default', op: 'read', args: ['https://example.com', '--json', '--format', 'html'] } },
     { args: ['read', 'https://example.com', '--wait-selector', '#done'], expected: { session: 'default', op: 'read', args: ['https://example.com', '--wait-selector', '#done'] } },
     { args: ['read', '--json', 'https://example.com', '--wait-selector', '#done'], expected: { session: 'default', op: 'read', args: ['https://example.com', '--json', '--wait-selector', '#done'] } },
     { args: ['--session', 'work', 'read'], expected: { session: 'work', op: 'read', args: [] } },

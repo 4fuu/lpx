@@ -14,7 +14,7 @@ Start with `lpx --help`. The offline guide includes commands, examples, output f
 - Run fully headless on servers, in containers, or in CI. [Lightpanda](https://github.com/lightpanda-io/browser) executes JavaScript without a display server, GPU, or Chromium installation.
 - Inspect a page with `lpx snapshot`, then click or fill fields using the numbered elements in the output. Each command works on the same live page. lpx never automatically repeats a failed action.
 - Keep accounts separate with `--session NAME`. Each session has its own page and cookies. Only cookies survive a graceful restart, and they stay on the local machine.
-- Get article text with `lpx read`, or add `--json` for the title, authors, and publication date. The [webxtract](https://github.com/taehnkim/webxtract) model runs on your CPU using the rendered HTML. It ships with the package and needs no LLM or external extraction API.
+- Get article text with `lpx read`, or choose `--format markdown` or `--format html` for structured article content. Add `--json` for the title, authors, publication date, and, with Markdown or HTML, images, code blocks, and footnotes. The [webxtract](https://github.com/taehnkim/webxtract) model runs on your CPU using the rendered HTML. It ships with the package and needs no LLM or external extraction API.
 
 ## Requirements
 

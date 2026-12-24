@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@lightpanda/browser": "2.0.5",
-    "webxtract": "0.0.3"
+    "webxtract": "0.0.6"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

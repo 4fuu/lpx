@@ -275,7 +275,7 @@ test('open, read plain and JSON, and current-page reads stay on the live page', 
     const jsonText = await runPage(page, 'read', ['--json'])
     const parsed = JSON.parse(jsonText)
     assert.equal(parsed.url, `${server.origin}/article?delay=50`)
-    assert.equal(parsed.modelVersion, 'webxtract-0.0.3')
+    assert.equal(parsed.modelVersion, 'webxtract-0.0.6')
     assert.equal(parsed.isArticle, true)
     assert.equal(parsed.title, 'Fixture Article One')
     assert.deepEqual(parsed.authors, ['Ada Fixture'])
@@ -289,6 +289,40 @@ test('open, read plain and JSON, and current-page reads stay on the live page', 
     assert.equal(requestCount(), before)
     assert.equal(await runtime.call('evaluate', { script: 'window.__boot' }), boot)
     assert.ok(!page.calls.some((call) => call.tool === 'extract'))
+  })
+})
+
+test('read --format chooses article body format and rich JSON fields', async () => {
+  await withRuntime(async (runtime) => {
+    const page = tracked(runtime)
+    await runPage(page, 'open', [`${server.origin}/article?delay=50`])
+    const before = requestCount()
+
+    const markdown = await runPage(page, 'read', ['--format', 'markdown'])
+    assert.match(markdown, /first fixture article is rendered/)
+    assert.ok(!markdown.includes('<article'))
+    const html = await runPage(page, 'read', ['--format', 'html'])
+    assert.match(html, /first fixture article is rendered/)
+    assert.ok(!html.includes('<script'))
+
+    const rich = JSON.parse(await runPage(page, 'read', ['--json', '--format', 'markdown']))
+    assert.equal(rich.url, `${server.origin}/article?delay=50`)
+    assert.equal(rich.modelVersion, 'webxtract-0.0.6')
+    assert.equal(rich.title, 'Fixture Article One')
+    assert.equal(rich.bodyText, undefined)
+    assert.match(rich.markdown, /first fixture article is rendered/)
+    assert.ok(Array.isArray(rich.images))
+    assert.ok(Array.isArray(rich.codeBlocks))
+    assert.ok(Array.isArray(rich.footnotes))
+
+    const plain = JSON.parse(await runPage(page, 'read', ['--json', '--format', 'text']))
+    assert.match(plain.bodyText, /first fixture article is rendered/)
+    assert.equal(plain.markdown, undefined)
+    assert.equal(requestCount(), before)
+
+    await assert.rejects(runPage(page, 'read', ['--format', 'yaml']), /unknown format yaml/)
+    await assert.rejects(runPage(page, 'read', ['--format']), /requires text, markdown or html/)
+    await assert.rejects(runPage(page, 'read', ['--format', 'html', '--format', 'text']), /more than once/)
   })
 })
 
@@ -452,7 +486,7 @@ test('non-article control returns empty plain output and preserved JSON', async 
     const parsed = JSON.parse(await runPage(page, 'read', ['--json']))
     assert.equal(Object.keys(parsed)[0], 'url')
     assert.equal(parsed.url, `${server.origin}/nonarticle`)
-    assert.equal(parsed.modelVersion, 'webxtract-0.0.3')
+    assert.equal(parsed.modelVersion, 'webxtract-0.0.6')
     assert.equal(parsed.isArticle, false)
     assert.equal(parsed.title, null)
     assert.deepEqual(parsed.authors, [])
