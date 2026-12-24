@@ -1,6 +1,6 @@
 {
   "name": "@4fu/lpx",
-  "version": "2026.1222.1",
+  "version": "2026.1224.0",
   "description": "Local browser CLI for agents with Lightpanda sessions and webxtract article extraction.",
   "type": "module",
   "bin": {
